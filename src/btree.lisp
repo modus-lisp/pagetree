@@ -279,29 +279,30 @@
       (when (key< key (aref (interior-keys it) i)) (return i)))))
 
 (defun btree-lookup (bt key)
-  "Return the value byte-vector for KEY, or NIL if absent."
-  (let ((root (btree-root bt)))
-    (when (zerop root) (return-from btree-lookup nil))
-    (labels ((descend (n)
-               (let ((buf (pager:pager-get (btree-pager bt) n)))
-                 (ecase (page-type buf)
-                   (#.+pt-interior+
-                    (let ((it (decode-interior buf)))
-                      (descend (aref (interior-children it)
-                                     (interior-child-index it key)))))
-                   (#.+pt-leaf+
-                    ;; In-page probe: locate KEY in the encoded leaf without
-                    ;; decoding every entry/value (the spend-check hot path).
-                    (multiple-value-bind (found vlen overflowp blob-off vstart blob-head)
-                        (leaf-probe buf key)
-                      (when found
-                        (if overflowp
-                            ;; slice the value out of the leaf's packed blob.
-                            (read-blob-slice bt blob-head blob-off vlen)
-                            ;; copy the inline value out of the page buffer (the
-                            ;; buffer may be evicted/reused after we return).
-                            (subseq buf vstart (+ vstart vlen))))))))))
-      (descend root))))
+  "Return the value byte-vector for KEY, or NIL if absent.
+
+   The whole descent is allocation-free until a hit: each interior is probed
+   in place (INTERIOR-PROBE reads only the child pointer for KEY — no struct,
+   no key copies) and the leaf is probed in place (LEAF-PROBE locates KEY's
+   value without decoding the entries).  Only on a hit do we materialize: an
+   inline value is copied out of the page buffer (it may be evicted after we
+   return); an overflow value is sliced from the leaf's packed blob."
+  (let ((pager (btree-pager bt))
+        (n (btree-root bt)))
+    (when (zerop n) (return-from btree-lookup nil))
+    (loop
+      (let ((buf (pager:pager-get pager n)))
+        (ecase (page-type buf)
+          (#.+pt-interior+
+           (setf n (interior-probe buf key)))
+          (#.+pt-leaf+
+           (return
+             (multiple-value-bind (found vlen overflowp blob-off vstart blob-head)
+                 (leaf-probe buf key)
+               (when found
+                 (if overflowp
+                     (read-blob-slice bt blob-head blob-off vlen)
+                     (subseq buf vstart (+ vstart vlen))))))))))))
 
 ;;; ====================================================================
 ;;;  Insert  (copy-on-write, bottom-up MULTI-WAY splits)
@@ -654,19 +655,18 @@
            (setf it parent)))))))
 
 (defun btree-lookup-present-p (bt key)
-  "T iff KEY exists (without reassembling overflow values)."
-  (let ((root (btree-root bt)))
-    (when (zerop root) (return-from btree-lookup-present-p nil))
-    (labels ((descend (n)
-               (let ((buf (pager:pager-get (btree-pager bt) n)))
-                 (ecase (page-type buf)
-                   (#.+pt-interior+
-                    (let ((it (decode-interior buf)))
-                      (descend (aref (interior-children it)
-                                     (interior-child-index it key)))))
-                   (#.+pt-leaf+
-                    (and (leaf-probe buf key) t))))))
-      (descend root))))
+  "T iff KEY exists (without reassembling overflow values).  Allocation-free
+   descent: interiors and the leaf are probed in place."
+  (let ((pager (btree-pager bt))
+        (n (btree-root bt)))
+    (when (zerop n) (return-from btree-lookup-present-p nil))
+    (loop
+      (let ((buf (pager:pager-get pager n)))
+        (ecase (page-type buf)
+          (#.+pt-interior+
+           (setf n (interior-probe buf key)))
+          (#.+pt-leaf+
+           (return (and (leaf-probe buf key) t))))))))
 
 ;;; ====================================================================
 ;;;  Delete  (copy-on-write, with rebalance/merge)

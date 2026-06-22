@@ -18,6 +18,13 @@
 (defconstant +page-size+ pagetree.device:+default-page-size+)
 
 ;;; ---- little-endian integer accessors -----------------------------------
+;;;
+;;; A page buffer is always a (SIMPLE-ARRAY (UNSIGNED-BYTE 8) (*)) handed back
+;;; by the pager (it MAKE-ARRAYs exactly that element type, and dev-read-page
+;;; fills it).  PAGE-BUF is the type the read hot path declares so SBCL compiles
+;;; AREF to a direct bounds-checked ub8 load instead of the generic
+;;; HAIRY-DATA-VECTOR-REF path that dominated the lookup profile.
+(deftype page-buf () '(simple-array (unsigned-byte 8) (*)))
 
 (declaim (inline u8ref (setf u8ref)))
 (defun u8ref (buf i) (aref buf i))
@@ -28,6 +35,28 @@
   (let ((v 0))
     (dotimes (i n v)
       (setf v (logior v (ash (aref buf (+ off i)) (* 8 i)))))))
+
+;;; Fast, allocation-free typed little-endian readers for the lookup hot path.
+;;; Identical results to RD-UINT but with the buffer typed as a simple ub8 array
+;;; and fixnum offsets, so AREF + the shift/or fold to inline machine ops.
+(declaim (inline fast-rd-u16 fast-rd-u64))
+(declaim (ftype (function (page-buf fixnum) (unsigned-byte 16)) fast-rd-u16))
+(defun fast-rd-u16 (buf off)
+  (declare (optimize (speed 3) (safety 1))
+           (type page-buf buf) (type fixnum off))
+  (logior (aref buf off)
+          (the (unsigned-byte 16) (ash (aref buf (+ off 1)) 8))))
+
+(declaim (ftype (function (page-buf fixnum) (unsigned-byte 64)) fast-rd-u64))
+(defun fast-rd-u64 (buf off)
+  (declare (optimize (speed 3) (safety 1))
+           (type page-buf buf) (type fixnum off))
+  (let ((v 0))
+    (declare (type (unsigned-byte 64) v))
+    (dotimes (i 8 v)
+      (declare (type (integer 0 8) i))
+      (setf v (logior v (the (unsigned-byte 64)
+                             (ash (aref buf (+ off i)) (the (integer 0 56) (* 8 i)))))))))
 
 (defun wr-uint (buf off n v)
   "Write V as an N-byte little-endian unsigned integer into BUF at OFF."
@@ -70,6 +99,25 @@
       (let ((b (aref buf off)))
         (incf off)
         (setf v (logior v (ash (logand b #x7f) shift)))
+        (when (zerop (logand b #x80)) (return (values v off)))
+        (incf shift 7)))))
+
+;;; Typed varint reader for the lookup hot path.  klen/vlen are small (a key is
+;;; <= a page, a coin value is small), so a fixnum accumulator is always safe
+;;; and the loop body folds to inline ub8 loads + shifts.  Same result as
+;;; RD-VARINT.
+(declaim (inline fast-rd-varint))
+(declaim (ftype (function (page-buf fixnum) (values fixnum fixnum)) fast-rd-varint))
+(defun fast-rd-varint (buf off)
+  (declare (optimize (speed 3) (safety 1))
+           (type page-buf buf) (type fixnum off))
+  (let ((v 0) (shift 0))
+    (declare (type fixnum v) (type (integer 0 63) shift))
+    (loop
+      (let ((b (aref buf off)))
+        (declare (type (unsigned-byte 8) b))
+        (incf off)
+        (setf v (logior v (the fixnum (ash (logand b #x7f) shift))))
         (when (zerop (logand b #x80)) (return (values v off)))
         (incf shift 7)))))
 
@@ -299,13 +347,21 @@
 ;;; value on every get (the common spend-check hot path).  Entries are sorted
 ;;; ascending, so we stop early once a stored key exceeds KEY.
 
+(declaim (inline buf-key-cmp))
+(declaim (ftype (function (page-buf fixnum fixnum page-buf) (integer -1 1)) buf-key-cmp))
 (defun buf-key-cmp (buf koff klen key)
   "Compare the KLEN bytes of BUF at KOFF against byte-vector KEY.
-   Returns -1, 0, or 1 for stored<key, stored=key, stored>key."
+   Returns -1, 0, or 1 for stored<key, stored=key, stored>key.  Compares in
+   place — no copy of either key is made."
+  (declare (optimize (speed 3) (safety 1))
+           (type page-buf buf key) (type fixnum koff klen))
   (let* ((lk (length key))
          (m (min klen lk)))
+    (declare (type fixnum lk m))
     (dotimes (i m)
-      (let ((x (aref buf (+ koff i))) (y (aref key i)))
+      (declare (type fixnum i))
+      (let ((x (aref buf (the fixnum (+ koff i)))) (y (aref key i)))
+        (declare (type (unsigned-byte 8) x y))
         (cond ((< x y) (return-from buf-key-cmp -1))
               ((> x y) (return-from buf-key-cmp 1)))))
     (cond ((< klen lk) -1) ((> klen lk) 1) (t 0))))
@@ -316,19 +372,32 @@
    value, BLOB-OFFSET is its byte offset into the leaf's overflow blob and
    BLOB-HEAD is that blob's chain head; for an inline value, VAL-START is its
    in-buffer byte offset.  Entries are sorted, so we stop early once a stored
-   key exceeds KEY."
-  (let ((count (rd-u16 buf 1))
-        (blob-head (rd-u64 buf 3))
+   key exceeds KEY.
+
+   Allocation-free: it never decodes the leaf into a struct nor copies any key
+   or value; it walks the encoded entries in place with typed accessors and
+   compares each stored key against KEY directly in the page buffer."
+  (declare (optimize (speed 3) (safety 1))
+           (type page-buf buf))
+  (let ((key (the page-buf (if (typep key 'page-buf) key
+                               (coerce key 'page-buf))))
+        (count (fast-rd-u16 buf 1))
+        (blob-head (fast-rd-u64 buf 3))
         (off +leaf-hdr+)
         (blob-off 0))
+    (declare (type fixnum count off blob-off))
     (dotimes (i count nil)
+      (declare (type fixnum i))
       (let ((flags (aref buf off)))
+        (declare (type (unsigned-byte 8) flags))
         (incf off)
-        (multiple-value-bind (klen o1) (rd-varint buf off)
-          (multiple-value-bind (vlen o2) (rd-varint buf o1)
+        (multiple-value-bind (klen o1) (fast-rd-varint buf off)
+          (multiple-value-bind (vlen o2) (fast-rd-varint buf o1)
+            (declare (type fixnum klen vlen o2))
             (let* ((overflowp (logtest flags +ov-flag+))
                    (kstart o2)
                    (cmp (buf-key-cmp buf kstart klen key)))
+              (declare (type fixnum kstart))
               (cond
                 ((zerop cmp)
                  (return-from leaf-probe
@@ -370,6 +439,44 @@
         (setf off (+ kstart klen))))))
 
 (defun interior-key-bytes (klen) (+ 2 klen))
+
+;;; ---- in-page interior probe (descend without decoding the node) --------
+;;;
+;;; A point-lookup descent only needs the child pointer to follow for KEY — not
+;;; the whole decoded interior (which conses a struct + adjustable vectors and
+;;; SUBSEQs every separator).  INTERIOR-PROBE walks the on-page separators in
+;;; place, comparing each against KEY with BUF-KEY-CMP (no key copy), and returns
+;;; the matching child page index directly out of the page buffer.
+;;;
+;;; Routing matches DECODE-INTERIOR + INTERIOR-CHILD-INDEX exactly: child[i]
+;;; holds keys < keys[i]; we return child[i] for the first i with key < keys[i],
+;;; else child[nkeys].  Children are stored first (child[0..nkeys] as u64 at
+;;; offset +int-hdr+), then the nkeys separators (u16 klen, key bytes); so the
+;;; key area starts at +int-hdr+ + 8*(nkeys+1) and child[i] sits at
+;;; +int-hdr+ + 8*i.
+(declaim (ftype (function (page-buf t) (unsigned-byte 64)) interior-probe))
+(defun interior-probe (buf key)
+  "Return the child page index to descend into for KEY from encoded interior
+   BUF, without decoding the node.  Same routing as DECODE-INTERIOR +
+   INTERIOR-CHILD-INDEX."
+  (declare (optimize (speed 3) (safety 1))
+           (type page-buf buf))
+  (let* ((key (the page-buf (if (typep key 'page-buf) key
+                                (coerce key 'page-buf))))
+         (nkeys (fast-rd-u16 buf 1))
+         (key-off (+ +int-hdr+ (the fixnum (* 8 (the fixnum (+ nkeys 1)))))))
+    (declare (type fixnum nkeys key-off))
+    (dotimes (i nkeys
+                ;; key >= every separator: descend the rightmost child[nkeys].
+                (fast-rd-u64 buf (+ +int-hdr+ (the fixnum (* 8 nkeys)))))
+      (declare (type fixnum i))
+      (let* ((klen (fast-rd-u16 buf key-off))
+             (kstart (+ key-off 2)))
+        (declare (type fixnum klen kstart))
+        ;; descend child[i] when KEY < keys[i] (stored > key, i.e. cmp = 1).
+        (when (= (buf-key-cmp buf kstart klen key) 1)
+          (return (fast-rd-u64 buf (+ +int-hdr+ (the fixnum (* 8 i))))))
+        (setf key-off (+ kstart klen))))))
 
 (defun encode-interior (it buf)
   (fill buf 0)
