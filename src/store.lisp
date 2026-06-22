@@ -138,6 +138,39 @@
   "Return the value for KEY, or NIL."
   (pagetree.btree:btree-lookup (%bt txn) (%as-bytes key)))
 
+(defun tapply-batch (txn ops &key sorted)
+  "Apply a BATCH of operations in ONE coordinated copy-on-write pass — the fast
+   path for flushing a staging buffer (e.g. cl-consensus's per-checkpoint UTXO
+   set).  Requires a write txn.
+
+   OPS is a sequence of (KEY . VAL) conses where VAL is a byte vector (put) or
+   the keyword :DELETE (delete).  Keys/values may be any (unsigned-byte 8)
+   sequence; they are coerced as needed.  Unless :SORTED is T (meaning OPS is
+   ALREADY a simple-vector sorted ascending by key with unique keys), OPS is
+   sorted by key and duplicate keys coalesced (last wins) first.
+
+   Semantically identical to TPUT/TDEL'ing the ops one-by-one in key order, but
+   amortizes the root-to-leaf descent and page copies across the whole batch.
+   Commits with the enclosing write txn (does not commit itself)."
+  (unless (eq (txn-mode txn) :write)
+    (error 'pagetree-error :message "tapply-batch requires a write transaction"))
+  (let ((vec (if sorted
+                 (if (typep ops 'simple-vector) ops (coerce ops 'simple-vector))
+                 ;; normalize key/val byte types up front, then let the btree sort.
+                 (let ((out (make-array (length ops))))
+                   (let ((i 0))
+                     (map nil (lambda (op)
+                                (setf (aref out i)
+                                      (cons (%as-bytes (car op))
+                                            (if (eq (cdr op) :delete)
+                                                :delete
+                                                (%as-bytes (cdr op)))))
+                                (incf i))
+                          ops))
+                   out))))
+    (pagetree.btree:btree-apply-batch (%bt txn) vec :sorted sorted))
+  t)
+
 (defun tdel (txn key)
   "Delete KEY if present.  Requires a write txn."
   (unless (eq (txn-mode txn) :write)

@@ -635,6 +635,271 @@
         (unless present (incf (btree-entry-count bt)))))
     bt))
 
+;;; ====================================================================
+;;;  Batched apply  (copy-on-write, ONE coordinated left-to-right pass)
+;;; ====================================================================
+;;;
+;;; BTREE-INSERT/DELETE descend root-to-leaf and CoW-copy the whole path PER KEY.
+;;; For a sorted run of K keys — the UTXO checkpoint-flush workload — that is ~K
+;;; re-descents and ~K path copies even though most keys route through the same
+;;; interior pages and land in a handful of adjacent leaves.
+;;;
+;;; APPLY-REC instead takes a batch SORTED by key and applies it in a single
+;;; coordinated recursive pass.  At each node it visits the touched children ONCE
+;;; (partitioning the sorted op-run by child), copies the node ONCE for the whole
+;;; batch, and writes each affected leaf ONCE (split into as many leaves as needed
+;;; in one go).  The result is byte-identical to applying the ops one-by-one with
+;;; BTREE-INSERT/BTREE-DELETE in key order:
+;;;
+;;;   * Routing is the SAME function (INTERIOR-CHILD-INDEX) keyed off the SAME
+;;;     separators; because the batch is sorted and separators are monotone, the
+;;;     keys routing to a given child form a CONTIGUOUS sub-run — so partitioning
+;;;     loses nothing.  After splicing in a child's split results, later children
+;;;     of THIS interior route by separators that are all > every key just added
+;;;     below the earlier children, so their routing is unaffected (exactly as if
+;;;     the inserts had happened sequentially, since each only ever splits its own
+;;;     subtree and promotes separators that sit to its right).
+;;;   * The leaf-level apply uses the SAME per-entry insert/replace/delete and the
+;;;     SAME overflow (blob load / materialize / repack) and SAME split
+;;;     (SPLIT-LEAF-MULTI) and interior split (SPLIT-INTERIOR-MULTI / BUILD-ROOT)
+;;;     machinery as the per-key path, so the on-disk format and the resulting
+;;;     tree shape match.
+;;;   * CoW discipline is unchanged: every touched page is FREE-PAGE'd and a fresh
+;;;     page allocated; deferred-free of committed pages until commit+sync is
+;;;     untouched.  The batch only changes HOW MANY times we copy each page within
+;;;     one txn (once per batch, not once per key) — never WHICH pages are live,
+;;;     nor the commit/recovery protocol.
+;;;
+;;; An OP is a cons (KEY . VAL): VAL is a byte vector for put, or the keyword
+;;; :DELETE for a delete.  OPS is a simple-vector sorted ascending by key with no
+;;; duplicate keys (the caller — e.g. cl-consensus flushing its staging hash table
+;;; — coalesces duplicates before sorting, which matches "last write wins").
+
+(defun op-key (op) (car op))
+(defun op-delete-p (op) (eq (cdr op) :delete))
+
+(defun batch-touches-overflow-p (bt lf ops lo hi)
+  "T iff applying OPS[lo,hi) to leaf LF adds, replaces, or removes any overflow
+   value — i.e. the leaf's packed blob must be rebuilt.  A batch of pure inline
+   puts/deletes that neither introduces an overflow value nor touches an existing
+   one leaves the blob untouched (keep-blob fast path)."
+  (declare (ignore bt))
+  (loop for i from lo below hi
+        for op = (aref ops i)
+        for key = (op-key op)
+        for existing = (leaf-find lf key)
+        for old-overflow = (and existing (overflow-val-p (aref (leaf-vals lf) existing)))
+        for new-overflow = (and (not (op-delete-p op))
+                                (not (inline-fits-p (length key) (length (cdr op)))))
+        thereis (or old-overflow new-overflow)))
+
+(defun leaf-apply-op (bt lf op)
+  "Apply a single OP (put or :delete) to in-memory leaf LF.  Returns the entry-
+   count delta (+1 insert, -1 delete-of-present, 0 replace / delete-absent).
+   Assumes any overflow blob has already been materialized when needed (callers
+   load it first when BATCH-TOUCHES-OVERFLOW-P)."
+  (let* ((key (op-key op))
+         (existing (leaf-find lf key)))
+    (cond
+      ((op-delete-p op)
+       (cond (existing (leaf-vector-delete lf existing) -1)
+             (t 0)))
+      (t
+       (multiple-value-bind (stored ovpg) (materialize-value bt key (cdr op))
+         (cond
+           (existing
+            (setf (aref (leaf-vals lf) existing) stored
+                  (aref (leaf-ovpgs lf) existing) ovpg)
+            0)
+           (t
+            (leaf-vector-insert lf (sorted-insert-pos lf key) key stored ovpg)
+            1)))))))
+
+(defun apply-rec (bt n ops lo hi)
+  "Apply the sorted op-run OPS[lo,hi) to the subtree rooted at page N (CoW), in
+   ONE pass.  Returns (values new-page seps children delta): NEW-PAGE is the
+   leftmost replacement page; on a split SEPS and CHILDREN are parallel lists of
+   the promoted separators and additional right-sibling pages; DELTA is the net
+   change in entry-count for this subtree.  Both SEPS and CHILDREN NIL when no
+   split occurred.  Mirrors INSERT-REC's split-result protocol exactly so the
+   parent splices results identically to the per-key path."
+  (let ((buf (pager:pager-get (btree-pager bt) n)))
+    (ecase (page-type buf)
+      (#.+pt-leaf+
+       (let* ((lf (decode-leaf buf))
+              (touches-overflow (batch-touches-overflow-p bt lf ops lo hi))
+              (delta 0))
+         (cond
+           (touches-overflow
+            ;; The blob will change: materialize it once, apply all ops, then
+            ;; repack (and free the old chain) — once for the whole run.
+            (let ((old-blob (leaf-load-overflow bt lf)))
+              (loop for i from lo below hi
+                    do (incf delta (leaf-apply-op bt lf (aref ops i))))
+              (free-page bt n)
+              (when (/= old-blob 0) (free-overflow bt old-blob))
+              (cond
+                ((leaf-overfull-p lf)
+                 (multiple-value-bind (leaves seps) (split-leaf-multi lf)
+                   (let ((pages (mapcar (lambda (l) (cow-leaf bt l)) leaves)))
+                     (values (first pages) seps (rest pages) delta))))
+                (t (values (cow-leaf bt lf) nil nil delta)))))
+           (t
+            ;; Pure inline puts/deletes: the blob (lazy markers + offsets) stays
+            ;; valid unless we SPLIT (which repartitions it across new leaves).
+            (loop for i from lo below hi
+                  do (incf delta (leaf-apply-op bt lf (aref ops i))))
+            (free-page bt n)
+            (cond
+              ((leaf-overfull-p lf)
+               (let ((old-blob (leaf-load-overflow bt lf)))
+                 (multiple-value-bind (leaves seps) (split-leaf-multi lf)
+                   (let ((pages (mapcar (lambda (l) (cow-leaf bt l)) leaves)))
+                     (when (/= old-blob 0) (free-overflow bt old-blob))
+                     (values (first pages) seps (rest pages) delta)))))
+              (t (values (cow-leaf-keep-blob bt lf) nil nil delta)))))))
+      (#.+pt-interior+
+       (let* ((it (decode-interior buf))
+              (delta 0))
+         (free-page bt n)
+         ;; Walk the sorted run, partitioning it into per-child contiguous groups
+         ;; via INTERIOR-CHILD-INDEX (the same routing the per-key path uses).
+         ;; Recurse ONCE per touched child, splicing each child's split results in
+         ;; immediately; because keys are sorted and separators monotone, later
+         ;; groups route to children at strictly higher positions, and the splice
+         ;; only inserts NEW children/separators to the RIGHT of the current one,
+         ;; so a position recomputed for the next group stays correct.
+         (let ((i lo))
+           (loop while (< i hi) do
+             ;; current child position for OPS[i]
+             (let* ((ci (interior-child-index it (op-key (aref ops i))))
+                    (j (1+ i)))
+               ;; extend the group while the next op routes to the SAME child
+               (loop while (and (< j hi)
+                                (= (interior-child-index it (op-key (aref ops j))) ci))
+                     do (incf j))
+               (let ((child (aref (interior-children it) ci)))
+                 (multiple-value-bind (new-child seps children d)
+                     (apply-rec bt child ops i j)
+                   (incf delta d)
+                   (setf (aref (interior-children it) ci) new-child)
+                   (when seps
+                     (interior-splice-children it ci seps children))))
+               (setf i j))))
+         (cond
+           ((interior-overfull-p it)
+            (multiple-value-bind (pieces proms) (split-interior-multi it)
+              (let ((pages (mapcar (lambda (p) (cow-interior bt p)) pieces)))
+                (values (first pages) proms (rest pages) delta))))
+           (t (values (cow-interior bt it) nil nil delta))))))))
+
+(defun btree-apply-sorted (bt ops)
+  "Apply OPS — a SIMPLE-VECTOR of (KEY . VAL) conses SORTED ascending by KEY with
+   no duplicate keys, VAL a byte vector (put) or :DELETE (delete) — to BT in one
+   coordinated CoW pass.  Semantically identical to BTREE-INSERT/BTREE-DELETE'ing
+   the ops one-by-one in the same order, but copies each interior page once per
+   batch and writes each leaf once.  Does NOT commit (caller commits the txn)."
+  (let ((nops (length ops)))
+    (when (zerop nops) (return-from btree-apply-sorted bt))
+    (let ((root (btree-root bt)))
+      (when (zerop root)
+        ;; Empty tree: build the first leaf from the (sorted) puts in the batch,
+        ;; then let the normal overfull-split path lift it into a tree.  Deletes
+        ;; against an empty tree are no-ops.
+        (let ((lf (make-empty-leaf))
+              (delta 0))
+          (loop for k from 0 below nops
+                for op = (aref ops k)
+                unless (op-delete-p op)
+                  do (multiple-value-bind (stored ovpg)
+                         (materialize-value bt (op-key op) (cdr op))
+                       (leaf-vector-insert lf (length (leaf-keys lf))
+                                           (op-key op) stored ovpg)
+                       (incf delta)))
+          (cond
+            ((zerop (length (leaf-keys lf))) nil) ; only deletes, nothing to do
+            ((leaf-overfull-p lf)
+             (multiple-value-bind (leaves seps) (split-leaf-multi lf)
+               (let ((pages (mapcar (lambda (l) (cow-leaf bt l)) leaves))
+                     (it (make-interior)))
+                 (vector-push-extend (first pages) (interior-children it))
+                 (loop for sep in seps
+                       for ch in (rest pages)
+                       do (vector-push-extend sep (interior-keys it))
+                          (vector-push-extend ch (interior-children it)))
+                 (setf (btree-root bt) (build-root bt it)))))
+            (t (setf (btree-root bt) (cow-leaf bt lf))))
+          (incf (btree-entry-count bt) delta))
+        (return-from btree-apply-sorted bt))
+      ;; Non-empty tree: one recursive pass.
+      (multiple-value-bind (new-root seps children delta) (apply-rec bt root ops 0 nops)
+        (cond
+          (seps
+           (let ((it (make-interior)))
+             (vector-push-extend new-root (interior-children it))
+             (loop for sep in seps
+                   for ch in children
+                   do (vector-push-extend sep (interior-keys it))
+                      (vector-push-extend ch (interior-children it)))
+             (setf (btree-root bt) (build-root bt it))))
+          (t (setf (btree-root bt) new-root)))
+        (incf (btree-entry-count bt) delta))
+      bt)))
+
+(defun sort-batch (ops)
+  "Coerce OPS (a sequence of (KEY . VAL) conses, VAL a byte vector or :DELETE)
+   into a SIMPLE-VECTOR sorted ascending by key, with duplicate keys coalesced so
+   that the LAST occurrence IN INPUT ORDER wins — matching the semantics of
+   applying the ops sequentially (last write wins).
+
+   CL:SORT is NOT guaranteed stable, so we cannot rely on sort order to identify
+   the input-last duplicate.  Instead we sort on a (key, input-index) compound
+   order: ties on key break by input index ASCENDING, so within each equal-key
+   run the LAST element is the one with the greatest input index = the input-last
+   write.  We then keep that last element of each run.
+
+   Callers whose keys are already unique (the cl-consensus UTXO staging buffer is
+   a hash table => unique keys) are unaffected; this only disambiguates the
+   degenerate duplicate-key case."
+  (let* ((n (length ops))
+         (tagged (make-array n)))
+    ;; tag each op with its input index so we can (a) make the sort total/stable
+    ;; on equal keys and (b) recover input order for last-write-wins.
+    (let ((i 0))
+      (map nil (lambda (op) (setf (aref tagged i) (cons i op)) (incf i)) ops))
+    (sort tagged (lambda (a b)
+                   (let ((ka (op-key (cdr a))) (kb (op-key (cdr b))))
+                     (cond ((key< ka kb) t)
+                           ((key< kb ka) nil)
+                           ;; equal keys: order by input index ascending, so the
+                           ;; LAST in a run is the input-last write.
+                           (t (< (car a) (car b)))))))
+    (let ((out (make-array n :fill-pointer 0)))
+      (loop for i from 0 below n
+            for entry = (aref tagged i)
+            for op = (cdr entry)
+            do (if (and (> (fill-pointer out) 0)
+                        (key= (op-key (aref out (1- (fill-pointer out)))) (op-key op)))
+                   (setf (aref out (1- (fill-pointer out))) op) ; keep later input idx
+                   (vector-push op out)))
+      (coerce out 'simple-vector))))
+
+(defun btree-apply-batch (bt ops &key (sorted nil))
+  "Public batch entry point.  OPS is a sequence of (KEY . VAL) conses, VAL a
+   byte vector (put) or :DELETE.  When :SORTED is NIL (default) OPS is sorted by
+   key and duplicate keys coalesced (last wins) first; pass :SORTED T only when
+   OPS is ALREADY a simple-vector sorted ascending with unique keys (skips the
+   sort).  Applies the batch in one CoW pass; does NOT commit."
+  (btree-apply-sorted bt (if sorted
+                             (if (typep ops 'simple-vector) ops (coerce ops 'simple-vector))
+                             (sort-batch ops))))
+
+(defun btree-insert-batch (bt keys-vals &key (sorted nil))
+  "Insert/replace a batch of KEY -> VAL pairs in one CoW pass (no deletes).
+   KEYS-VALS is a sequence of (KEY . VAL) conses (VAL a byte vector).  See
+   BTREE-APPLY-BATCH for the :SORTED contract.  Does NOT commit."
+  (btree-apply-batch bt keys-vals :sorted sorted))
+
 (defun build-root (bt it)
   "Turn the in-memory interior IT (which may be larger than a page) into a root
    page index, splitting into multiple levels as needed until the top is a

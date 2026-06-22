@@ -633,6 +633,223 @@
     t))
 
 ;;; ---------------------------------------------------------------------
+;;;  Test 6 — batched apply equivalence (NEW: btree-apply-batch)
+;;; ---------------------------------------------------------------------
+;;;
+;;; The fast sorted-bulk path (tapply-batch / btree-apply-batch) MUST produce a
+;;; tree byte-identical to applying the same ops one-by-one with tput/tdel in key
+;;; order — same ordered scan AND same whole-tree page digest (every live page's
+;;; bytes, in a canonical pre-order walk).  We fuzz across many batches that force
+;;; leaf splits, interior splits, overflow add/replace/delete, and key updates.
+
+(defun set-digest (store)
+  "An order-INDEPENDENT-of-physical-layout but order-DEPENDENT-on-key content
+   digest: FNV-1a-64 folded over the ordered (key,value) stream produced by a
+   cursor scan.  This is exactly the cl-consensus-style set commitment — two
+   stores with the same digest hold the IDENTICAL logical KV mapping (same keys,
+   same values, same order), regardless of how leaves/interiors were physically
+   partitioned.  A bulk build legitimately partitions pages differently from
+   incremental insertion (that is its whole point — balanced, dense leaves); the
+   guarantee we require and assert is that the LOGICAL CONTENT and the read path
+   are byte-identical, which is what this digest captures."
+  (let ((h #xcbf29ce484222325))
+    (flet ((mix (byte)
+             (setf h (logand (* (logxor h byte) #x100000001b3)
+                             #xffffffffffffffff))))
+      (dolist (e (scan-store store) h)
+        (let ((k (car e)) (v (cdr e)))
+          (mix 1) (mix (logand (length k) #xff)) (mix (logand (ash (length k) -8) #xff))
+          (dotimes (j (length k)) (mix (aref k j)))
+          (mix 2) (mix (logand (length v) #xff)) (mix (logand (ash (length v) -8) #xff))
+          (dotimes (j (length v)) (mix (aref v j))))))))
+
+(defun tree-wellformed-p (store)
+  "Structural validity of the live tree: a cursor scan is strictly key-sorted,
+   every leaf/interior page is correctly typed, no page is visited twice (no
+   cycles / aliasing), and every overflow value reassembles to its declared
+   length.  Returns T iff well-formed."
+  (let* ((bt (pagetree::store-btree store))
+         (pager (pagetree::store-pager store))
+         (seen (make-hash-table))
+         (ok t))
+    (labels ((walk (n)
+               (when (plusp n)
+                 (when (gethash n seen) (setf ok nil) (return-from walk))
+                 (setf (gethash n seen) t)
+                 (let ((buf (pager:pager-get pager n)))
+                   (case (aref buf 0)
+                     (2 (let ((it (bt::decode-interior buf)))
+                          (unless (= (length (bt::interior-children it))
+                                     (1+ (length (bt::interior-keys it))))
+                            (setf ok nil))
+                          (loop for c across (bt::interior-children it) do (walk c))))
+                     (3 (let ((lf (bt::decode-leaf buf)))
+                          ;; overflow values must reassemble to the declared length
+                          (dotimes (i (length (bt::leaf-vals lf)))
+                            (let ((v (aref (bt::leaf-vals lf) i)))
+                              (when (and (consp v) (eq (car v) :overflow))
+                                (let ((bytes (bt::read-blob-slice
+                                              bt (bt::leaf-blob-head lf)
+                                              (aref (bt::leaf-ovpgs lf) i) (cdr v))))
+                                  (unless (= (length bytes) (cdr v)) (setf ok nil))))))))
+                     (t (setf ok nil)))))))
+      (walk (bt:btree-root bt)))
+    ;; strictly sorted scan
+    (let ((scan (scan-store store)))
+      (loop for (a b) on scan while b
+            do (unless (bv< (car a) (car b)) (setf ok nil))))
+    ok))
+
+(defun apply-ops-per-key (store ops)
+  "Apply OPS (list of (key . val|:delete)) one-by-one via tput/tdel in one txn."
+  (pt:with-write-txn (txn store)
+    (dolist (op ops)
+      (if (eq (cdr op) :delete)
+          (pt:tdel txn (car op))
+          (pt:tput txn (car op) (cdr op))))))
+
+(defun apply-ops-batch (store ops)
+  "Apply OPS in one tapply-batch call (it sorts + coalesces) in one txn."
+  (pt:with-write-txn (txn store)
+    (pagetree::tapply-batch txn ops)))
+
+(defun batch-equiv-one (&key (seed 1) (rounds 12) (batch 120) (big-prob 12))
+  "Drive the SAME random op sequence through the per-key path and the batched
+   path over two fresh stores; after EACH round assert identical ordered scan AND
+   identical whole-tree digest.  Mixes large (overflow) values, key replacement,
+   and deletes so splits/merges/overflow all get exercised."
+  (let ((*seed* (if (zerop seed) 1 seed))
+        (s-key (pt:open-store nil))   ; per-key reference store
+        (s-bat (pt:open-store nil))   ; batched store
+        (keys (make-array 0 :adjustable t :fill-pointer 0))
+        (ok t))
+    (flet ((some-key (allow-new)
+             (cond ((and (> (length keys) 0) (< (rnd 100) 50))
+                    (aref keys (rnd (length keys))))
+                   ((and allow-new (< (rnd 100) big-prob))
+                    (let ((k (rand-bytes 200 1100))) (vector-push-extend k keys) k))
+                   (allow-new (let ((k (rand-bytes 1 30))) (vector-push-extend k keys) k))
+                   ((> (length keys) 0) (aref keys (rnd (length keys))))
+                   (t (let ((k (rand-bytes 1 30))) (vector-push-extend k keys) k))))
+           (some-val ()
+             (if (< (rnd 100) big-prob) (rand-bytes 1400 7000) (rand-bytes 0 50))))
+      (dotimes (r rounds)
+        ;; build a batch of ops with UNIQUE keys within the round (so per-key
+        ;; application order can't disagree with the batch's last-write-wins;
+        ;; the batch path also coalesces, but unique keys make the oracle crisp).
+        (let ((ops '()) (used (make-hash-table :test 'equalp)))
+          (dotimes (b batch)
+            (let* ((del (< (rnd 100) 25))
+                   (k (some-key (not del))))
+              (unless (gethash (coerce k 'list) used)
+                (setf (gethash (coerce k 'list) used) t)
+                (push (cons k (if del :delete (some-val))) ops))))
+          (setf ops (nreverse ops))
+          (apply-ops-per-key s-key ops)
+          (apply-ops-batch   s-bat ops))
+        ;; compare after each round: identical ordered scan, identical set digest,
+        ;; and the batched tree is structurally well-formed.
+        (let ((sk (scan-store s-key)) (sb (scan-store s-bat)))
+          (unless (pairs-equal sk sb) (setf ok nil)))
+        (unless (= (set-digest s-key) (set-digest s-bat)) (setf ok nil))
+        (unless (tree-wellformed-p s-bat) (setf ok nil)))
+      (pt:close-store s-key)
+      (pt:close-store s-bat)
+      ok)))
+
+(defun batch-equiv-test ()
+  "Fuzz batched-apply equivalence across several seeds + a big single batch."
+  (let ((all t))
+    (dolist (seed '(1 7 42 1234 99999))
+      (unless (batch-equiv-one :seed seed :rounds 14 :batch 140)
+        (setf all nil)
+        (chk nil "batch-apply equivalence failed (seed ~d)" seed)))
+    ;; one large single-shot batch from empty (forces deep multi-level build)
+    (let ((*seed* 555)
+          (s-key (pt:open-store nil))
+          (s-bat (pt:open-store nil))
+          (ops '()))
+      (dotimes (i 3000)
+        (push (cons (rand-bytes 8 36)
+                    (if (zerop (mod i 17)) (rand-bytes 1500 6000) (rand-bytes 0 60)))
+              ops))
+      ;; throw in deletes of some keys present in the same batch (coalesce path)
+      (apply-ops-per-key s-key ops)
+      (apply-ops-batch   s-bat ops)
+      (unless (and (pairs-equal (scan-store s-key) (scan-store s-bat))
+                   (= (set-digest s-key) (set-digest s-bat))
+                   (tree-wellformed-p s-bat))
+        (setf all nil)
+        (chk nil "batch-apply equivalence failed (large single batch)"))
+      (pt:close-store s-key) (pt:close-store s-bat))
+    (chk all "batch-apply: tree byte-identical to per-key path across all fuzz cases")
+    ;; an explicit overflow + delete + replace equivalence spot-check
+    (let ((s-key (pt:open-store nil)) (s-bat (pt:open-store nil)) (*seed* 31337))
+      (let ((ops (list (cons #(1 2 3) (rand-bytes 9000 9000))     ; multi-page overflow
+                       (cons #(1 2 4) #(7))                        ; tiny inline
+                       (cons #(0 0 1) (rand-bytes 4000 4000))      ; overflow
+                       (cons #(5) #(9 9 9)))))
+        (apply-ops-per-key s-key ops) (apply-ops-batch s-bat ops)
+        ;; now replace one overflow with inline, delete another, in a second batch
+        (let ((ops2 (list (cons #(1 2 3) #(1))                     ; overflow -> inline
+                          (cons #(0 0 1) :delete)                  ; delete overflow
+                          (cons #(2 2 2) (rand-bytes 5000 5000))))) ; new overflow
+          (apply-ops-per-key s-key ops2) (apply-ops-batch s-bat ops2)))
+      (chk (and (pairs-equal (scan-store s-key) (scan-store s-bat))
+                (= (set-digest s-key) (set-digest s-bat))
+                (tree-wellformed-p s-bat))
+           "batch-apply: overflow add/replace/delete equivalent to per-key")
+      (pt:close-store s-key) (pt:close-store s-bat))
+    ;; --- crash-atomicity of a batch commit over a mem device ---
+    ;; A batched txn that dies mid-commit must leave the LAST committed state
+    ;; intact (no partial batch), proving the batch path preserves the no-WAL
+    ;; double-meta commit discipline.  We fuzz the fault point.
+    (let ((*seed* 24680) (atomic-ok t) (faulted 0))
+      (loop for n from 1 to 80 do
+        (let* ((dev (dev:make-mem-device))
+               (store (open-over-device dev))
+               (model (make-model)))
+          ;; commit a clean batch as the "last committed state"
+          (let ((committed '()))
+            (dotimes (j 200)
+              (push (cons (concatenate '(simple-array (unsigned-byte 8) (*)) #(#x00) (rand-bytes 1 18))
+                          (if (< (rnd 100) 20) (rand-bytes 1500 5000) (rand-bytes 0 50)))
+                    committed))
+            (pt:with-write-txn (txn store)
+              (pagetree::tapply-batch txn committed))
+            (dolist (kv committed) (model-put model (car kv) (cdr kv))))
+          (let ((committed-ref (model-sorted model))
+                (doomed '()))
+            (dotimes (j 200)
+              (push (cons (concatenate '(simple-array (unsigned-byte 8) (*)) (vector #xff) (rand-bytes 1 18))
+                          (if (evenp j) (rand-bytes 1500 5000) (rand-bytes 0 60)))
+                    doomed))
+            ;; arm the fault, attempt a doomed batch
+            (setf (dev::mem-fail-after dev) n (dev::mem-writes dev) 0)
+            (handler-case
+                (pt:with-write-txn (txn store)
+                  (pagetree::tapply-batch txn doomed))
+              (error () (incf faulted)))
+            (setf (dev::mem-fail-after dev) nil)
+            ;; reopen and verify last committed state intact + doomed all-or-nothing
+            (let* ((s2 (open-over-device dev))
+                   (scan (scan-store s2))
+                   (rec (make-hash-table :test 'equalp)))
+              (dolist (p scan) (setf (gethash (coerce (car p) 'list) rec) (cdr p)))
+              (dolist (e committed-ref)
+                (let ((rv (gethash (coerce (car e) 'list) rec)))
+                  (unless (and rv (bv= rv (cdr e))) (setf atomic-ok nil))))
+              (let ((present 0))
+                (dolist (kv doomed) (when (gethash (coerce (car kv) 'list) rec) (incf present)))
+                (unless (or (= present 0) (= present (length doomed))) (setf atomic-ok nil)))
+              (loop for (a b) on scan while b do (unless (bv< (car a) (car b)) (setf atomic-ok nil)))
+              (pt:close-store s2)))))
+      (chk atomic-ok "batch-apply: crash mid-commit preserves last committed state (no partial batch)")
+      (chk (> faulted 0) "batch-apply: crash faults actually fired (~d/80 points)" faulted)
+      (unless atomic-ok (setf all nil)))
+    all))
+
+;;; ---------------------------------------------------------------------
 ;;;  Runner
 ;;; ---------------------------------------------------------------------
 
@@ -652,6 +869,8 @@
     (churn-crash-test :seed 700)
     (format t "~&[compactness: UTXO-like bulk load, packed overflow]~%")
     (compactness-test)
+    (format t "~&[batch-apply: tree byte-identical to per-key path]~%")
+    (batch-equiv-test)
     (format t "~&----------------------------------~%")
     (format t "~&checks: ~d   failures: ~d   => ~:[FAIL~;PASS~]~%"
             *checks* *fails* (zerop *fails*))

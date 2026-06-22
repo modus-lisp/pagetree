@@ -13,6 +13,8 @@
    #:with-write-txn #:with-read-txn #:commit-txn #:abort-txn
    ;; KV ops (keys/values are (unsigned-byte 8) vectors)
    #:tput #:tget #:tdel
+   ;; batched apply (fast sorted bulk put/delete — staging-buffer flush)
+   #:tapply-batch
    ;; ordered cursor (for set-digest scans)
    #:tcursor #:cursor-first #:cursor-next #:cursor-key #:cursor-value
    ;; conditions
@@ -45,4 +47,6 @@
   (:nicknames #:pt-btree)
   (:export
    #:+page-size+ #:btree-open #:btree-lookup #:btree-insert #:btree-delete
-   #:btree-commit #:btree-root #:btree-cursor))
+   #:btree-commit #:btree-root #:btree-cursor
+   ;; batched apply (sorted bulk insert/delete in one CoW pass)
+   #:btree-apply-batch #:btree-insert-batch))
