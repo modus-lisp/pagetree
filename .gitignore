@@ -1,0 +1,5 @@
+*.fasl
+*.pt
+*.pt.tmp
+/test/*.tmp
+*~
