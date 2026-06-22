@@ -14,37 +14,49 @@
 ;;;; the SAME object until that page is freed — so CoW must alloc a new page and
 ;;;; copy, never mutate a live page in place expecting isolation.
 ;;;;
-;;;; CACHE / EVICTION
+;;;; CACHE / EVICTION  (CLOCK / second-chance — was strict LRU)
 ;;;;   The cache is RAM-budgeted: total cached bytes are tracked, and when they
-;;;;   exceed CACHE-BYTES the least-recently-used CLEAN pages are evicted until
-;;;;   back within budget.  Recency is an O(1) doubly-linked list (most-recent at
-;;;;   the head); every pager-get/pager-alloc touches the entry to the head.
+;;;;   exceed CACHE-BYTES, CLEAN pages are evicted until back within budget.
 ;;;;
-;;;;   HARD INVARIANT: only CLEAN pages are ever evicted.  A dirty page lives in
-;;;;   the cache until pager-flush writes it (whereupon it becomes clean and
-;;;;   eligible again).  Eviction relies solely on "clean => evictable": the
-;;;;   btree uses copy-on-write, so re-reading an evicted clean page yields equal
-;;;;   bytes.  No pin/unpin.  The cache may legitimately exceed CACHE-BYTES if
-;;;;   the dirty working set alone is larger than the budget — dirty pages are
-;;;;   never dropped to honor the budget (correctness beats the soft cap).
+;;;;   Recency is approximated with the CLOCK (second-chance) algorithm instead of
+;;;;   strict LRU.  Entries sit on an O(1) circular ring; each carries one
+;;;;   REFERENCE bit.  The single per-visit cost on the hot read path (pager-get
+;;;;   hit) is *setting that bit* — no list unlink/relink.  That removes the
+;;;;   LRU bookkeeping that dominated the lookup hot path.
+;;;;
+;;;;   Eviction sweeps a "hand" around the ring: an entry whose ref bit is set is
+;;;;   given a second chance (bit cleared, hand advances); an entry with a clear
+;;;;   ref bit that is CLEAN is evicted.  This is the classic LRU approximation
+;;;;   (one ref bit ≈ recency) used by real buffer managers.
+;;;;
+;;;;   HARD INVARIANT (unchanged): only CLEAN pages are ever evicted.  A dirty
+;;;;   page lives in the cache until pager-flush writes it (whereupon it becomes
+;;;;   clean and eligible again).  Eviction relies solely on "clean => evictable":
+;;;;   the btree uses copy-on-write, so re-reading an evicted clean page yields
+;;;;   equal bytes.  No pin/unpin.  The cache may legitimately exceed CACHE-BYTES
+;;;;   if the dirty working set alone is larger than the budget — dirty pages are
+;;;;   never dropped to honor the budget (correctness beats the soft cap).  The
+;;;;   clock sweep simply skips dirty entries (it neither evicts them nor clears
+;;;;   their ref bit), so a buffer held by a caller is stable until freed.
 
 (in-package #:pagetree.pager)
 
 ;;; -------------------------------------------------------------------------
-;;; Cache entry: a node in the LRU list AND the value in the lookup table.
+;;; Cache entry: a node in the CLOCK ring AND the value in the lookup table.
 ;;; -------------------------------------------------------------------------
 (defstruct (centry (:constructor %make-centry))
   index            ; page index (key)
   buf              ; (unsigned-byte 8) buffer  (the SAME object handed to caller)
   dirty            ; t when this page has unflushed mutations
-  prev             ; LRU list: toward most-recently-used (head)
-  next)            ; LRU list: toward least-recently-used (tail)
+  (ref nil)        ; CLOCK reference bit: set on use, cleared by the sweep
+  prev             ; circular ring link
+  next)            ; circular ring link
 
 (defstruct (pager (:constructor %make-pager))
   device
   (table (make-hash-table))   ; page-index -> centry
-  (head nil)                  ; most-recently-used centry, or nil
-  (tail nil)                  ; least-recently-used centry, or nil
+  (hand nil)                  ; CLOCK hand: the next eviction candidate, or nil
+  (count 0)                   ; number of entries on the ring
   (freelist '())              ; reusable page indices (in-memory only)
   (used-bytes 0)              ; sum of (length buf) over all cached entries
   (cache-bytes 0))            ; soft RAM budget
@@ -56,54 +68,101 @@
 (defun %psize (p) (dev:dev-page-size (pager-device p)))
 
 ;;; -------------------------------------------------------------------------
-;;; LRU list maintenance (doubly-linked, head = MRU, tail = LRU).
+;;; CLOCK ring maintenance (circular doubly-linked list).
+;;;
+;;; HAND points at the next candidate the evictor will examine.  Newly inserted
+;;; entries go in just BEHIND the hand (i.e. they are the most-recently examined
+;;; spot and will be looked at last), giving a fresh page a full sweep before it
+;;; can be considered for eviction.
 ;;; -------------------------------------------------------------------------
-(defun %lru-unlink (p e)
-  "Remove E from the LRU list."
-  (let ((pv (centry-prev e)) (nx (centry-next e)))
-    (if pv (setf (centry-next pv) nx) (setf (pager-head p) nx))
-    (if nx (setf (centry-prev nx) pv) (setf (pager-tail p) pv))
-    (setf (centry-prev e) nil (centry-next e) nil)))
+(defun %ring-insert (p e)
+  "Splice E into the ring immediately before HAND (so HAND still points at the
+   same candidate and E is the last entry the hand will reach)."
+  (let ((h (pager-hand p)))
+    (cond
+      ((null h)
+       ;; First entry: a singleton ring pointing at itself; it is the hand.
+       (setf (centry-prev e) e
+             (centry-next e) e
+             (pager-hand p) e))
+      (t
+       ;; Insert between (centry-prev h) and h.
+       (let ((pv (centry-prev h)))
+         (setf (centry-prev e) pv
+               (centry-next e) h
+               (centry-next pv) e
+               (centry-prev h) e)))))
+  (incf (pager-count p)))
 
-(defun %lru-push-front (p e)
-  "Insert E at the head (most-recently-used) of the LRU list."
-  (let ((h (pager-head p)))
+(defun %ring-remove (p e)
+  "Unlink E from the ring, fixing up HAND if it pointed at E."
+  (let ((pv (centry-prev e))
+        (nx (centry-next e)))
+    (cond
+      ((eq e nx)                       ; singleton: ring becomes empty
+       (setf (pager-hand p) nil))
+      (t
+       (setf (centry-next pv) nx
+             (centry-prev nx) pv)
+       (when (eq (pager-hand p) e)
+         (setf (pager-hand p) nx))))
     (setf (centry-prev e) nil
-          (centry-next e) h)
-    (if h (setf (centry-prev h) e) (setf (pager-tail p) e))
-    (setf (pager-head p) e)))
-
-(defun %touch (p e)
-  "Mark E most-recently-used."
-  (unless (eq e (pager-head p))
-    (%lru-unlink p e)
-    (%lru-push-front p e)))
+          (centry-next e) nil))
+  (decf (pager-count p)))
 
 (defun %insert (p index buf dirty)
   "Create a cache entry for INDEX/BUF, install it, account its bytes, and (if
-   needed) evict clean LRU pages to get back within budget.  Returns the entry."
-  (let ((e (%make-centry :index index :buf buf :dirty dirty)))
+   needed) evict clean pages to get back within budget.  Returns the entry.  A
+   freshly inserted entry starts referenced (ref=t) so it survives the first
+   sweep that reaches it."
+  (let ((e (%make-centry :index index :buf buf :dirty dirty :ref t)))
     (setf (gethash index (pager-table p)) e)
-    (%lru-push-front p e)
+    (%ring-insert p e)
     (incf (pager-used-bytes p) (length buf))
     (%maybe-evict p)
     e))
 
 ;;; -------------------------------------------------------------------------
-;;; Eviction: walk from the LRU tail, dropping CLEAN entries until within
-;;; budget (or nothing clean remains to drop).
+;;; Eviction: the CLOCK sweep.  Advance the hand; on each entry:
+;;;   - DIRTY  -> skip untouched (never evicted; ref bit left alone).
+;;;   - ref=t  -> second chance: clear ref, advance.
+;;;   - ref=nil & clean -> evict.
+;;; The loop terminates: once back within budget it stops; otherwise it stops
+;;; when no clean entry remains droppable (a full revolution sees only dirty
+;;; pages — every clean page would have had its ref cleared on the first pass and
+;;; been evicted on the second).  We bound the work by counting consecutive
+;;; non-evictable (dirty) inspections so an all-dirty ring can't spin forever.
 ;;; -------------------------------------------------------------------------
 (defun %maybe-evict (p)
   (let ((budget (pager-cache-bytes p)))
-    (when (plusp budget)
-      (let ((e (pager-tail p)))
-        (loop while (and e (> (pager-used-bytes p) budget)) do
-          (let ((prev (centry-prev e)))   ; toward MRU; next victim candidate
-            (unless (centry-dirty e)
-              (%lru-unlink p e)
-              (remhash (centry-index e) (pager-table p))
-              (decf (pager-used-bytes p) (length (centry-buf e))))
-            (setf e prev)))))))
+    (when (and (plusp budget) (> (pager-used-bytes p) budget))
+      ;; SKIPS counts consecutive entries we passed over WITHOUT clearing a ref
+      ;; bit or evicting (i.e. dirty entries).  If that reaches the ring size, the
+      ;; whole ring is dirty/pinned and nothing more can be dropped — bail.
+      (let ((skips 0))
+        (loop
+          (let ((e (pager-hand p)))
+            (when (null e) (return))            ; empty ring
+            (cond
+              ((centry-dirty e)
+               ;; Pinned: cannot evict, leave ref bit untouched, move on.
+               (incf skips)
+               (when (>= skips (pager-count p)) (return))
+               (setf (pager-hand p) (centry-next e)))
+              ((centry-ref e)
+               ;; Second chance: clear the bit and advance.  This counts as
+               ;; progress, so reset the dirty-skip counter.
+               (setf (centry-ref e) nil
+                     skips 0
+                     (pager-hand p) (centry-next e)))
+              (t
+               ;; Clean, unreferenced: evict it.  Advance the hand off it first.
+               (setf (pager-hand p) (centry-next e))
+               (remhash (centry-index e) (pager-table p))
+               (decf (pager-used-bytes p) (length (centry-buf e)))
+               (%ring-remove p e)
+               (setf skips 0)
+               (when (<= (pager-used-bytes p) budget) (return))))))))))
 
 ;;; -------------------------------------------------------------------------
 ;;; Public API.
@@ -113,10 +172,16 @@
    then must pager-dirty N for it to persist.  The returned object is stable
    until page N is freed; a CLEAN page may be evicted and re-read transparently
    (yielding equal bytes), but is reconstructed as a fresh equal buffer only on
-   a subsequent miss — never silently swapped while a caller holds it."
+   a subsequent miss — never silently swapped while a caller holds it.
+
+   HOT PATH: a cache hit just sets the entry's reference bit (no ring surgery)."
   (let ((e (gethash n (pager-table p))))
     (if e
-        (progn (%touch p e) (centry-buf e))
+        (progn
+          ;; Mark referenced for the CLOCK sweep.  Avoid a redundant write when
+          ;; already set (keeps the common re-hit branch a pure read + return).
+          (unless (centry-ref e) (setf (centry-ref e) t))
+          (centry-buf e))
         (let ((buf (make-array (%psize p) :element-type '(unsigned-byte 8))))
           (dev:dev-read-page (pager-device p) n buf)
           (centry-buf (%insert p n buf nil))))))
@@ -126,8 +191,8 @@
    against eviction until flushed."
   (let ((e (gethash n (pager-table p))))
     (when e
-      (setf (centry-dirty e) t)
-      (%touch p e)))
+      (setf (centry-dirty e) t
+            (centry-ref e) t)))
   (values))
 
 (defun pager-alloc (p)
@@ -139,9 +204,9 @@
     ;; A freed index may still have a stale entry; replace it cleanly.
     (let ((old (gethash n (pager-table p))))
       (when old
-        (%lru-unlink p old)
         (decf (pager-used-bytes p) (length (centry-buf old)))
-        (remhash n (pager-table p))))
+        (remhash n (pager-table p))
+        (%ring-remove p old)))
     (let ((buf (make-array (%psize p) :element-type '(unsigned-byte 8)
                                       :initial-element 0)))
       (%insert p n buf t))
@@ -152,9 +217,9 @@
    stability contract no longer applies) and clears any dirty state."
   (let ((e (gethash n (pager-table p))))
     (when e
-      (%lru-unlink p e)
       (decf (pager-used-bytes p) (length (centry-buf e)))
-      (remhash n (pager-table p))))
+      (remhash n (pager-table p))
+      (%ring-remove p e)))
   (push n (pager-freelist p))
   (values))
 

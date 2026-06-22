@@ -46,8 +46,18 @@
   (txn-allocated (make-hash-table)) ; page-index -> t  (alloc'd this txn)
   (pending-frees '()))               ; committed-tree pages freed this txn
 
-;;; Spill threshold: an inline value bigger than this goes to overflow so a leaf
-;;; can always hold a handful of entries.  Generous — fits small coins inline.
+;;; Spill threshold: a value at most this big stays INLINE in the leaf; larger
+;;; values go to the leaf's PACKED overflow blob (see node.lisp's LEAF section
+;;; and the blob helpers below).
+;;;
+;;; The old design ALSO spilled values over 1/4 page, but burned a whole 4 KB
+;;; page per spilled value — a 300 B script cost 4096 B, which dominated the
+;;; on-disk size.  The fix is not the threshold but the PACKING: a leaf's
+;;; overflow values now share ONE tight chain (see node.lisp), so spilling costs
+;;; ~the value's own bytes, not a page.  With packing in place the exact
+;;; threshold barely matters; we keep it at 1/4 page so small coins (and the
+;;; lower part of the "large" range) stay inline in dense leaves — the spend
+;;; hot path then needs no extra page read — and only larger values overflow.
 (defun inline-value-limit () (floor +page-size+ 4))
 
 ;;; ====================================================================
@@ -162,11 +172,20 @@
      (pager:pager-free (btree-pager bt) n))
     (t (push n (btree-pending-frees bt)))))
 
-;;; ---- overflow chains ----
+;;; ---- packed, leaf-local overflow blobs ----
+;;;
+;;; A leaf's overflow values are CONCATENATED, in entry order, into one blob
+;;; written to a single overflow chain (tight: only the chain's last page is
+;;; partial).  The leaf header holds the chain head; an overflow entry carries
+;;; only its vlen, and its slice is located by the running sum of preceding
+;;; overflow vlens.  The chain is owned 1:1 by the leaf and rewritten/freed with
+;;; it under copy-on-write, so packing needs no cross-leaf reference counting.
 
 (defun write-overflow (bt value)
-  "Spill VALUE (a byte vector) into a fresh overflow chain; return the first
-   page index."
+  "Spill the byte vector VALUE (a leaf's whole overflow blob) into a fresh tightly
+   packed overflow chain; return the head page index (0 for an empty blob)."
+  (when (zerop (length value))
+    (return-from write-overflow 0))
   (let* ((cap (overflow-capacity))
          (len (length value))
          (chunks (max 1 (ceiling len cap)))
@@ -183,7 +202,7 @@
     (first pages)))
 
 (defun read-overflow (bt first-page)
-  "Reassemble the full byte vector from an overflow chain starting at FIRST-PAGE."
+  "Reassemble the full blob byte vector from an overflow chain at FIRST-PAGE."
   (let ((out (make-array 0 :element-type '(unsigned-byte 8)
                            :adjustable t :fill-pointer 0))
         (p first-page))
@@ -195,6 +214,12 @@
                  (replace out chunk :start1 base))
                (setf p next)))
     (coerce out '(simple-array (unsigned-byte 8) (*)))))
+
+(defun read-blob-slice (bt head offset len)
+  "Return the LEN-byte value at byte OFFSET within the overflow blob at chain
+   HEAD."
+  (let ((blob (read-overflow bt head)))
+    (subseq blob offset (+ offset len))))
 
 (defun free-overflow (bt first-page)
   "Free every page in an overflow chain."
@@ -210,15 +235,20 @@
 ;;;  Sizing — decide when a node must split
 ;;; ====================================================================
 
+(defun leaf-entry-size (lf i)
+  "On-page byte cost of entry I of leaf LF."
+  (let* ((key (aref (leaf-keys lf) i))
+         (val (aref (leaf-vals lf) i))
+         (ovpage (aref (leaf-ovpgs lf) i))
+         (overflowp (overflow-val-p val))
+         (vlen (if overflowp (overflow-val-len val) (length val))))
+    (leaf-entry-bytes (length key) vlen overflowp ovpage)))
+
 (defun leaf-encoded-size (lf)
   "Bytes a leaf would occupy when encoded."
   (let ((sz +leaf-hdr+))
     (dotimes (i (length (leaf-keys lf)) sz)
-      (let* ((key (aref (leaf-keys lf) i))
-             (val (aref (leaf-vals lf) i))
-             (overflowp (and (consp val) (eq (car val) :overflow)))
-             (vlen (if overflowp (cdr val) (length val))))
-        (incf sz (leaf-entry-bytes (length key) vlen overflowp))))))
+      (incf sz (leaf-entry-size lf i)))))
 
 (defun interior-encoded-size (it)
   (let ((sz (+ +int-hdr+ (* 8 (length (interior-children it))))))
@@ -260,23 +290,29 @@
                       (descend (aref (interior-children it)
                                      (interior-child-index it key)))))
                    (#.+pt-leaf+
-                    (let* ((lf (decode-leaf buf))
-                           (i (leaf-find lf key)))
-                      (when i
-                        (let ((val (aref (leaf-vals lf) i)))
-                          (if (and (consp val) (eq (car val) :overflow))
-                              (read-overflow bt (aref (leaf-ovpgs lf) i))
-                              val)))))))))
+                    ;; In-page probe: locate KEY in the encoded leaf without
+                    ;; decoding every entry/value (the spend-check hot path).
+                    (multiple-value-bind (found vlen overflowp blob-off vstart blob-head)
+                        (leaf-probe buf key)
+                      (when found
+                        (if overflowp
+                            ;; slice the value out of the leaf's packed blob.
+                            (read-blob-slice bt blob-head blob-off vlen)
+                            ;; copy the inline value out of the page buffer (the
+                            ;; buffer may be evicted/reused after we return).
+                            (subseq buf vstart (+ vstart vlen))))))))))
       (descend root))))
 
 ;;; ====================================================================
-;;;  Insert  (copy-on-write, bottom-up splits)
+;;;  Insert  (copy-on-write, bottom-up MULTI-WAY splits)
 ;;; ====================================================================
 ;;;
-;;; insert-rec returns (values new-page split-key split-right) where:
-;;;   new-page    — replacement page index for the subtree at N (CoW)
-;;;   split-key   — NIL, or the separator key promoted to the parent on a split
-;;;   split-right — the right sibling page index when split-key is non-NIL.
+;;; insert-rec returns (values new-page seps children) where:
+;;;   new-page  — replacement page index for the subtree at N (CoW)
+;;;   seps      — NIL, or a list of separator keys promoted to the parent
+;;;   children  — NIL, or the parallel list of additional right-sibling pages
+;;; A node may split into MORE than two pieces (variable-length entries), so the
+;;; split result is a list, not a single sibling; the parent splices them in.
 
 (defun sorted-insert-pos (lf key)
   "Position at which KEY should be inserted in sorted leaf LF."
@@ -297,53 +333,185 @@
 
 (defun make-empty-leaf () (make-leaf))
 
-(defun split-leaf (lf)
-  "Split LF in half; return (values left right separator-key).  SEPARATOR is the
-   first key of RIGHT (B+tree: separators are copies, leaf keys stay in leaves)."
+;;; ---- multi-way split --------------------------------------------------
+;;;
+;;; Variable-length entries (inline values up to nearly a page; keys up to a
+;;; page) mean an overfull node can exceed TWO pages, or have an interior entry
+;;; so large that a single 2-way split cannot produce two <=page halves (the
+;;; oversized entry's two neighbour-runs may BOTH overflow when joined to it).
+;;; A 2-way split is therefore not always sufficient.  We instead GREEDILY
+;;; bin-pack the entries left-to-right into as many pages as needed: open a new
+;;; page whenever the next entry would not fit the current one.  This always
+;;; succeeds (each entry fits a page on its own — the inline limit + key bound
+;;; guarantee it) and keeps every page but the last densely packed.
+;;;
+;;; SPLIT-LEAF-MULTI returns (values leaves seps), parallel so that LEAVES has
+;;; one more element than SEPS and SEPS[i] is the first key of LEAVES[i+1] (the
+;;; B+tree separator: a copy, since leaf keys stay in leaves).
+
+(defun split-leaf-multi (lf)
+  "Split LF into a list of leaves, each <= one page, returning (values leaves
+   seps) where SEPS[i] is the first key of LEAVES[i+1].
+
+   We choose NPARTS = max(2, ceil(total/page)) and fill parts toward a BALANCED
+   target of total/NPARTS bytes each (rolling a new part once the current passes
+   the target) — never exceeding a page.  Balancing (not packing each part full)
+   leaves every part with headroom, so a freshly split leaf doesn't immediately
+   re-split on the next insert (which would thrash fill downward).  A single
+   oversized entry still lands alone in its own part: NPARTS and the hard page
+   cap accommodate it."
   (let* ((n (length (leaf-keys lf)))
-         (mid (floor n 2))
-         (left (make-empty-leaf))
-         (right (make-empty-leaf)))
-    (dotimes (i mid)
-      (vector-push-extend (aref (leaf-keys lf) i) (leaf-keys left))
-      (vector-push-extend (aref (leaf-vals lf) i) (leaf-vals left))
-      (vector-push-extend (aref (leaf-ovpgs lf) i) (leaf-ovpgs left)))
-    (loop for i from mid below n
-          do (vector-push-extend (aref (leaf-keys lf) i) (leaf-keys right))
-             (vector-push-extend (aref (leaf-vals lf) i) (leaf-vals right))
-             (vector-push-extend (aref (leaf-ovpgs lf) i) (leaf-ovpgs right)))
-    (values left right (copy-seq (aref (leaf-keys right) 0)))))
+         (total (- (leaf-encoded-size lf) +leaf-hdr+))
+         (nparts (max 2 (ceiling (leaf-encoded-size lf) +page-size+)))
+         (target (ceiling total nparts))
+         (leaves '())
+         (cur (make-empty-leaf))
+         (cur-bytes +leaf-hdr+)
+         (made 1))
+    (flet ((roll ()
+             (push cur leaves)
+             (setf cur (make-empty-leaf) cur-bytes +leaf-hdr+)
+             (incf made)))
+      (dotimes (i n)
+        (let ((esz (leaf-entry-size lf i)))
+          (when (and (> (length (leaf-keys cur)) 0)
+                     (or (> (+ cur-bytes esz) +page-size+)          ; hard page cap
+                         (and (< made nparts)                       ; balance target
+                              (> (+ cur-bytes esz) (+ +leaf-hdr+ target)))))
+            (roll))
+          (vector-push-extend (aref (leaf-keys lf) i) (leaf-keys cur))
+          (vector-push-extend (aref (leaf-vals lf) i) (leaf-vals cur))
+          (vector-push-extend (aref (leaf-ovpgs lf) i) (leaf-ovpgs cur))
+          (incf cur-bytes esz)))
+      (push cur leaves))
+    (setf leaves (nreverse leaves))
+    (values leaves
+            (loop for tail on (cdr leaves)
+                  collect (copy-seq (aref (leaf-keys (car tail)) 0))))))
 
-(defun split-interior (it)
-  "Split interior IT; return (values left right promoted-key).  The middle key
-   is PROMOTED (removed from both children)."
-  (let* ((nkeys (length (interior-keys it)))
-         (mid (floor nkeys 2))
-         (promoted (aref (interior-keys it) mid))
-         (left (make-interior))
-         (right (make-interior)))
-    ;; left: children[0..mid], keys[0..mid-1]
-    (dotimes (i (1+ mid))
-      (vector-push-extend (aref (interior-children it) i) (interior-children left)))
-    (dotimes (i mid)
-      (vector-push-extend (aref (interior-keys it) i) (interior-keys left)))
-    ;; right: children[mid+1..], keys[mid+1..]
-    (loop for i from (1+ mid) below (length (interior-children it))
-          do (vector-push-extend (aref (interior-children it) i) (interior-children right)))
-    (loop for i from (1+ mid) below nkeys
-          do (vector-push-extend (aref (interior-keys it) i) (interior-keys right)))
-    (values left right (copy-seq promoted))))
+(defun split-interior-multi (it)
+  "Split interior IT into a list of interiors, each <= one page, PROMOTING a
+   separator between consecutive pieces (the separator key between the last child
+   of one piece and the first child of the next is removed from both and
+   promoted).  Returns (values interiors promoted-seps), parallel so INTERIORS
+   has one more element than PROMOTED-SEPS.
 
-(defun materialize-value (bt val)
-  "Decide inline vs overflow for VAL (a byte vector).  Returns (values stored
-   ovpg) where STORED is either the byte vector (inline) or a (:overflow . len)
-   marker, and OVPG is the overflow first-page (0 if inline)."
-  (if (> (length val) (inline-value-limit))
-      (values (cons :overflow (length val)) (write-overflow bt val))
-      (values val 0)))
+   Like SPLIT-LEAF-MULTI, we target a BALANCED piece size (total/NPARTS) so the
+   pieces keep headroom and don't immediately re-split, rather than packing each
+   piece full."
+  (let* ((total (interior-encoded-size it))
+         (nparts (max 2 (ceiling total +page-size+)))
+         (target (ceiling total nparts))
+         (pieces '())
+         (proms '())
+         (cur (make-interior))
+         (cur-bytes (+ +int-hdr+ 8))     ; header + first child pointer
+         (made 1))
+    ;; Walk children left-to-right; each child after the first is preceded by a
+    ;; separator key (interior-keys[c-1]).  When opening a new piece we PROMOTE
+    ;; the separator that would have joined the two pieces.
+    (vector-push-extend (aref (interior-children it) 0) (interior-children cur))
+    (loop for c from 1 below (length (interior-children it))
+          for sep = (aref (interior-keys it) (1- c))
+          for child = (aref (interior-children it) c)
+          for add = (+ (interior-key-bytes (length sep)) 8)
+          do (cond
+               ((or (> (+ cur-bytes add) +page-size+)               ; hard page cap
+                    (and (< made nparts)                            ; balance target
+                         (> (+ cur-bytes add) target)
+                         (> (length (interior-children cur)) 1)))
+                ;; close CUR; SEP is promoted (joins CUR's piece to the next).
+                (push cur pieces)
+                (push (copy-seq sep) proms)
+                (setf cur (make-interior) cur-bytes (+ +int-hdr+ 8))
+                (incf made)
+                (vector-push-extend child (interior-children cur))
+                (incf cur-bytes 8))
+               (t
+                (vector-push-extend (copy-seq sep) (interior-keys cur))
+                (vector-push-extend child (interior-children cur))
+                (incf cur-bytes add))))
+    (push cur pieces)
+    (values (nreverse pieces) (nreverse proms))))
+
+(defun inline-fits-p (klen vlen)
+  "T iff a single leaf entry with key length KLEN and inline value length VLEN
+   fits within one page (so the leaf holding it alone is always encodable).
+   This is the real inline gate — it accounts for the KEY, not just the value,
+   so a large key forces even a moderate value to overflow.  We also cap the
+   value at the inline-value-limit to keep small-coin leaves well packed."
+  (and (<= vlen (inline-value-limit))
+       (<= (+ +leaf-hdr+ (leaf-entry-bytes klen vlen nil)) +page-size+)))
+
+(defun materialize-value (bt key val)
+  "Decide inline vs overflow for VAL given KEY.  Returns (values stored ovpg):
+   STORED is the byte vector (inline) or a (:overflow-bytes . bytes) marker whose
+   bytes are repacked into the leaf's blob at COW time; OVPG is unused (0)."
+  (declare (ignore bt))
+  (if (inline-fits-p (length key) (length val))
+      (values val 0)
+      (values (cons :overflow-bytes (coerce val '(simple-array (unsigned-byte 8) (*))))
+              0)))
+
+(defun leaf-load-overflow (bt lf)
+  "Materialize LF's overflow values into RAM so the leaf can be repacked under
+   CoW.  Replaces every lazy (:overflow . vlen) marker with (:overflow-bytes .
+   bytes) sliced from the on-disk blob, then returns the OLD blob-head chain to
+   free (0 if none).  Idempotent-ish: entries already :overflow-bytes (freshly
+   inserted) are left as-is.  Reads the blob at most once."
+  (let ((head (leaf-blob-head lf))
+        (any nil))
+    (loop for v across (leaf-vals lf)
+          when (and (consp v) (eq (car v) :overflow)) do (setf any t))
+    (when (and any (/= head 0))
+      (let ((blob (read-overflow bt head)))
+        (dotimes (i (length (leaf-vals lf)))
+          (let ((v (aref (leaf-vals lf) i)))
+            (when (and (consp v) (eq (car v) :overflow))
+              (let ((off (aref (leaf-ovpgs lf) i))
+                    (len (cdr v)))
+                (setf (aref (leaf-vals lf) i)
+                      (cons :overflow-bytes (subseq blob off (+ off len))))
+                (setf (aref (leaf-ovpgs lf) i) 0))))))) ; offsets recomputed on cow
+    ;; clear the head on the in-memory leaf; cow rebuilds it
+    (setf (leaf-blob-head lf) 0)
+    head))
+
+(defun leaf-pack-blob (bt lf)
+  "Build LF's overflow blob from its :overflow-bytes entries (in entry order),
+   write it as a fresh tight chain, set LF's BLOB-HEAD, and assign per-entry blob
+   offsets.  No-op (head 0) if LF has no overflow values."
+  (let ((total 0))
+    (loop for v across (leaf-vals lf)
+          when (and (consp v) (eq (car v) :overflow-bytes))
+            do (incf total (length (cdr v))))
+    (cond
+      ((zerop total) (setf (leaf-blob-head lf) 0))
+      (t
+       (let ((blob (make-array total :element-type '(unsigned-byte 8)))
+             (off 0))
+         (dotimes (i (length (leaf-vals lf)))
+           (let ((v (aref (leaf-vals lf) i)))
+             (when (and (consp v) (eq (car v) :overflow-bytes))
+               (let ((bytes (cdr v)))
+                 (replace blob bytes :start1 off)
+                 (setf (aref (leaf-ovpgs lf) i) off)
+                 (incf off (length bytes))))))
+         (setf (leaf-blob-head lf) (write-overflow bt blob)))))))
 
 (defun cow-leaf (bt lf)
-  "Encode LF into a fresh page; return its index."
+  "Pack LF's overflow blob (if any) into a fresh chain, then encode LF into a
+   fresh page; return its index.  The caller is responsible for freeing the
+   leaf's OLD blob chain (via LEAF-LOAD-OVERFLOW's return)."
+  (leaf-pack-blob bt lf)
+  (alloc-and-encode bt (lambda (buf) (encode-leaf lf buf))))
+
+(defun cow-leaf-keep-blob (bt lf)
+  "Encode LF into a fresh page WITHOUT rewriting its overflow blob: LF's lazy
+   (:overflow . vlen) markers and BLOB-HEAD are preserved, so the existing chain
+   stays live and shared by the new leaf page.  Valid only when the leaf's set of
+   overflow values (and their order/offsets in the blob) is unchanged — e.g. a
+   plain inline insert/replace with no split."
   (alloc-and-encode bt (lambda (buf) (encode-leaf lf buf))))
 
 (defun cow-interior (bt it)
@@ -351,52 +519,91 @@
 
 (defun insert-rec (bt n key val)
   "Insert KEY/VAL into the subtree rooted at page N (CoW).  Returns
-   (values new-page sep right) — sep/right non-NIL on split."
+   (values new-page seps children): NEW-PAGE is the leftmost replacement page;
+   on a split, SEPS and CHILDREN are PARALLEL lists (CHILDREN are the additional
+   right-sibling pages, SEPS[i] the separator key between the running group and
+   CHILDREN[i]).  Both NIL when no split occurred."
   (let ((buf (pager:pager-get (btree-pager bt) n)))
     (ecase (page-type buf)
       (#.+pt-leaf+
        (let* ((lf (decode-leaf buf))
-              (existing (leaf-find lf key)))
-         (when existing
-           ;; replace: free any old overflow chain for this slot.
-           (let ((old (aref (leaf-vals lf) existing)))
-             (when (and (consp old) (eq (car old) :overflow))
-               (free-overflow bt (aref (leaf-ovpgs lf) existing)))))
-         (multiple-value-bind (stored ovpg) (materialize-value bt val)
-           (if existing
-               (setf (aref (leaf-vals lf) existing) stored
-                     (aref (leaf-ovpgs lf) existing) ovpg)
-               (leaf-vector-insert lf (sorted-insert-pos lf key) key stored ovpg)))
-         (free-page bt n)
+              (existing (leaf-find lf key))
+              (new-overflows (not (inline-fits-p (length key) (length val))))
+              (old-overflow (and existing (overflow-val-p (aref (leaf-vals lf) existing))))
+              ;; The blob only needs repacking when an overflow value is added,
+              ;; removed, or replaced.  A plain inline insert/replace into a leaf
+              ;; that doesn't split leaves the blob untouched — we then keep the
+              ;; existing chain (no rewrite), avoiding write amplification.
+              (touches-overflow (or new-overflows old-overflow)))
          (cond
-           ((leaf-overfull-p lf)
-            (multiple-value-bind (left right sep) (split-leaf lf)
-              (values (cow-leaf bt left) sep (cow-leaf bt right))))
-           (t (values (cow-leaf bt lf) nil nil)))))
+           (touches-overflow
+            (let ((old-blob (leaf-load-overflow bt lf)))
+              (multiple-value-bind (stored ovpg) (materialize-value bt key val)
+                (if existing
+                    (setf (aref (leaf-vals lf) existing) stored
+                          (aref (leaf-ovpgs lf) existing) ovpg)
+                    (leaf-vector-insert lf (sorted-insert-pos lf key) key stored ovpg)))
+              (free-page bt n)
+              (when (/= old-blob 0) (free-overflow bt old-blob))
+              (cond
+                ((leaf-overfull-p lf)
+                 (multiple-value-bind (leaves seps) (split-leaf-multi lf)
+                   (let ((pages (mapcar (lambda (l) (cow-leaf bt l)) leaves)))
+                     (values (first pages) seps (rest pages)))))
+                (t (values (cow-leaf bt lf) nil nil)))))
+           (t
+            ;; pure inline change; blob (lazy markers + offsets) stays valid.
+            (multiple-value-bind (stored ovpg) (materialize-value bt key val)
+              (if existing
+                  (setf (aref (leaf-vals lf) existing) stored
+                        (aref (leaf-ovpgs lf) existing) ovpg)
+                  (leaf-vector-insert lf (sorted-insert-pos lf key) key stored ovpg)))
+            (free-page bt n)
+            (cond
+              ((leaf-overfull-p lf)
+               ;; split needs to repartition the blob across the new leaves.
+               (let ((old-blob (leaf-load-overflow bt lf)))
+                 (multiple-value-bind (leaves seps) (split-leaf-multi lf)
+                   (let ((pages (mapcar (lambda (l) (cow-leaf bt l)) leaves)))
+                     (when (/= old-blob 0) (free-overflow bt old-blob))
+                     (values (first pages) seps (rest pages))))))
+              (t (values (cow-leaf-keep-blob bt lf) nil nil)))))))
       (#.+pt-interior+
        (let* ((it (decode-interior buf))
               (ci (interior-child-index it key))
               (child (aref (interior-children it) ci)))
          (free-page bt n)
-         (multiple-value-bind (new-child sep right) (insert-rec bt child key val)
+         (multiple-value-bind (new-child seps children) (insert-rec bt child key val)
            (setf (aref (interior-children it) ci) new-child)
+           (when seps
+             ;; splice the additional children/separators after position ci.
+             (interior-splice-children it ci seps children))
            (cond
-             (sep
-              ;; insert separator at position ci, right child at ci+1
-              (vector-push-extend nil (interior-keys it))
-              (loop for i from (1- (length (interior-keys it))) downto (1+ ci)
-                    do (setf (aref (interior-keys it) i) (aref (interior-keys it) (1- i))))
-              (setf (aref (interior-keys it) ci) sep)
-              (vector-push-extend nil (interior-children it))
-              (loop for i from (1- (length (interior-children it))) downto (+ ci 2)
-                    do (setf (aref (interior-children it) i) (aref (interior-children it) (1- i))))
-              (setf (aref (interior-children it) (1+ ci)) right)
-              (cond
-                ((interior-overfull-p it)
-                 (multiple-value-bind (left rt prom) (split-interior it)
-                   (values (cow-interior bt left) prom (cow-interior bt rt))))
-                (t (values (cow-interior bt it) nil nil))))
+             ((interior-overfull-p it)
+              (multiple-value-bind (pieces proms) (split-interior-multi it)
+                (let ((pages (mapcar (lambda (p) (cow-interior bt p)) pieces)))
+                  (values (first pages) proms (rest pages)))))
              (t (values (cow-interior bt it) nil nil)))))))))
+
+(defun interior-splice-children (it ci seps children)
+  "After child position CI of interior IT, splice in the parallel lists SEPS and
+   CHILDREN: each CHILDREN[i] becomes a new child to the right, with SEPS[i] as
+   the separator preceding it.  The original child at CI stays in place; the new
+   ones are inserted at CI+1, CI+2, ... in order."
+  (loop for sep in seps
+        for ch in children
+        for at from (1+ ci)
+        do ;; insert separator key at position (1- at) ... we keep keys/children
+           ;; aligned: child[j] is bounded above by key[j-1].  Inserting child at
+           ;; position AT pairs with key at position (1- AT).
+           (vector-push-extend nil (interior-keys it))
+           (loop for i from (1- (length (interior-keys it))) downto at
+                 do (setf (aref (interior-keys it) i) (aref (interior-keys it) (1- i))))
+           (setf (aref (interior-keys it) (1- at)) sep)
+           (vector-push-extend nil (interior-children it))
+           (loop for i from (1- (length (interior-children it))) downto (1+ at)
+                 do (setf (aref (interior-children it) i) (aref (interior-children it) (1- i))))
+           (setf (aref (interior-children it) at) ch)))
 
 (defun btree-insert (bt key val)
   "Insert/replace KEY -> VAL.  Keys/values are (unsigned-byte 8) vectors."
@@ -404,24 +611,47 @@
     (when (zerop root)
       ;; empty tree: create the first leaf
       (let ((lf (make-empty-leaf)))
-        (multiple-value-bind (stored ovpg) (materialize-value bt val)
+        (multiple-value-bind (stored ovpg) (materialize-value bt key val)
           (leaf-vector-insert lf 0 key stored ovpg))
         (setf (btree-root bt) (cow-leaf bt lf))
         (incf (btree-entry-count bt))
         (return-from btree-insert bt)))
     (let ((present (btree-lookup-present-p bt key)))
-      (multiple-value-bind (new-root sep right) (insert-rec bt root key val)
+      (multiple-value-bind (new-root seps children) (insert-rec bt root key val)
         (cond
-          (sep
-           ;; root split: new interior with two children
+          (seps
+           ;; root split: a new interior parents the running child + all siblings.
+           ;; The interior itself may exceed a page (many promoted separators), so
+           ;; build it then split-and-stack until a single root <= a page remains.
            (let ((it (make-interior)))
              (vector-push-extend new-root (interior-children it))
-             (vector-push-extend sep (interior-keys it))
-             (vector-push-extend right (interior-children it))
-             (setf (btree-root bt) (cow-interior bt it))))
+             (loop for sep in seps
+                   for ch in children
+                   do (vector-push-extend sep (interior-keys it))
+                      (vector-push-extend ch (interior-children it)))
+             (setf (btree-root bt) (build-root bt it))))
           (t (setf (btree-root bt) new-root)))
         (unless present (incf (btree-entry-count bt)))))
     bt))
+
+(defun build-root (bt it)
+  "Turn the in-memory interior IT (which may be larger than a page) into a root
+   page index, splitting into multiple levels as needed until the top is a
+   single <=page node.  Returns the root page index."
+  (loop
+    (cond
+      ((not (interior-overfull-p it))
+       (return (cow-interior bt it)))
+      (t
+       (multiple-value-bind (pieces proms) (split-interior-multi it)
+         (let ((pages (mapcar (lambda (p) (cow-interior bt p)) pieces))
+               (parent (make-interior)))
+           (vector-push-extend (first pages) (interior-children parent))
+           (loop for sep in proms
+                 for ch in (rest pages)
+                 do (vector-push-extend sep (interior-keys parent))
+                    (vector-push-extend ch (interior-children parent)))
+           (setf it parent)))))))
 
 (defun btree-lookup-present-p (bt key)
   "T iff KEY exists (without reassembling overflow values)."
@@ -435,7 +665,7 @@
                       (descend (aref (interior-children it)
                                      (interior-child-index it key)))))
                    (#.+pt-leaf+
-                    (and (leaf-find (decode-leaf buf) key) t))))))
+                    (and (leaf-probe buf key) t))))))
       (descend root))))
 
 ;;; ====================================================================
@@ -468,14 +698,19 @@
               (i (leaf-find lf key)))
          (cond
            ((null i) (values n nil nil))   ; not present, no CoW needed
+           ((overflow-val-p (aref (leaf-vals lf) i))
+            ;; deleting an overflow value: repack the survivors' blob.
+            (let ((old-blob (leaf-load-overflow bt lf)))
+              (leaf-vector-delete lf i)
+              (free-page bt n)
+              (when (/= old-blob 0) (free-overflow bt old-blob))
+              (values (cow-leaf bt lf) (leaf-underflow-p lf) t)))
            (t
-            ;; free overflow chain if any
-            (let ((old (aref (leaf-vals lf) i)))
-              (when (and (consp old) (eq (car old) :overflow))
-                (free-overflow bt (aref (leaf-ovpgs lf) i))))
+            ;; deleting an inline value: the blob (lazy markers + offsets) is
+            ;; untouched — keep the existing chain, no rewrite.
             (leaf-vector-delete lf i)
             (free-page bt n)
-            (values (cow-leaf bt lf) (leaf-underflow-p lf) t)))))
+            (values (cow-leaf-keep-blob bt lf) (leaf-underflow-p lf) t)))))
       (#.+pt-interior+
        (let* ((it (decode-interior buf))
               (ci (interior-child-index it key))
@@ -544,6 +779,14 @@
 (defun merge-or-borrow-leaves (bt it li ri lp rp)
   (let ((la (decode-leaf (pager:pager-get (btree-pager bt) lp)))
         (lb (decode-leaf (pager:pager-get (btree-pager bt) rp))))
+    ;; Materialize BOTH overflow blobs first: entries move between leaves, so
+    ;; their values must be carried as bytes (offsets are blob-relative and would
+    ;; otherwise be wrong in the destination leaf's repacked blob).  Free both old
+    ;; chains; cow-leaf repacks each result.
+    (let ((ba (leaf-load-overflow bt la))
+          (bb (leaf-load-overflow bt lb)))
+      (when (/= ba 0) (free-overflow bt ba))
+      (when (/= bb 0) (free-overflow bt bb)))
     (cond
       ((<= (combined-leaf-size la lb) +page-size+)
        ;; MERGE rp into lp
@@ -748,11 +991,15 @@
 (defun cursor-value (cur)
   (let ((lf (cursor-leaf cur)))
     (when (and lf (< (cursor-leaf-idx cur) (length (leaf-keys lf))))
-      (let ((val (aref (leaf-vals lf) (cursor-leaf-idx cur))))
-        (if (and (consp val) (eq (car val) :overflow))
-            (read-overflow (cursor-btree cur)
-                           (aref (leaf-ovpgs lf) (cursor-leaf-idx cur)))
-            val)))))
+      (let* ((i (cursor-leaf-idx cur))
+             (val (aref (leaf-vals lf) i)))
+        (cond
+          ((and (consp val) (eq (car val) :overflow))
+           ;; slice from the leaf's packed blob (offset in OVPGS, head in leaf).
+           (read-blob-slice (cursor-btree cur) (leaf-blob-head lf)
+                            (aref (leaf-ovpgs lf) i) (cdr val)))
+          ((and (consp val) (eq (car val) :overflow-bytes)) (cdr val))
+          (t val))))))
 
 ;;; ====================================================================
 ;;;  Persistent freelist — serialize the free set, commit-atomic

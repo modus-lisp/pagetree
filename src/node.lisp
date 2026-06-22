@@ -43,6 +43,36 @@
 (defun rd-u64 (buf off) (rd-uint buf off 8))
 (defun wr-u64 (buf off v) (wr-uint buf off 8 v))
 
+;;; ---- LEB128 varints -----------------------------------------------------
+;;;
+;;; Unsigned little-endian base-128: 7 payload bits/byte, high bit = "more".
+;;; Used for the per-leaf-entry klen/vlen/ovpage so a typical small-coin entry
+;;; carries a ~3-byte header (flags + 1B klen + 1B vlen) rather than a fixed 15.
+
+(defun varint-size (v)
+  "Bytes the unsigned integer V occupies as a LEB128 varint."
+  (let ((n 1))
+    (loop while (>= v #x80) do (setf v (ash v -7)) (incf n))
+    n))
+
+(defun wr-varint (buf off v)
+  "Write unsigned V as a LEB128 varint into BUF at OFF; return the next offset."
+  (loop
+    (let ((b (logand v #x7f)))
+      (setf v (ash v -7))
+      (cond ((zerop v) (setf (aref buf off) b) (return (1+ off)))
+            (t (setf (aref buf off) (logior b #x80)) (incf off))))))
+
+(defun rd-varint (buf off)
+  "Read a LEB128 varint from BUF at OFF; return (values value next-offset)."
+  (let ((v 0) (shift 0))
+    (loop
+      (let ((b (aref buf off)))
+        (incf off)
+        (setf v (logior v (ash (logand b #x7f) shift)))
+        (when (zerop (logand b #x80)) (return (values v off)))
+        (incf shift 7)))))
+
 ;;; ---- page type tags ----------------------------------------------------
 
 (defconstant +pt-meta+     1)
@@ -141,84 +171,173 @@
 ;;; Slotted layout, entries stored contiguously and in sorted key order.
 ;;;   off 0  u8   type (+pt-leaf+)
 ;;;       1  u16  count
-;;;       3  ...  entries
-;;; each entry:
-;;;   u16  klen
-;;;   u8   flags   (bit0 = value-is-overflow)
-;;;   u32  vlen    (logical value length, even when overflowed)
-;;;   u64  ovpage  (first overflow page, 0 if inline)
-;;;   key bytes  (klen)
-;;;   val bytes  (vlen)            -- only when NOT overflow
+;;;       3  u64  blob-head   (first page of this leaf's PACKED OVERFLOW blob,
+;;;                            0 if the leaf has no overflow values)
+;;;      11  ...  entries
+;;; each entry (VARINT-packed header — a small coin costs ~3 header bytes):
+;;;   u8       flags    (bit0 = value-is-overflow)
+;;;   varint   klen
+;;;   varint   vlen     (logical value length, even when overflowed)
+;;;   key bytes (klen)
+;;;   val bytes (vlen)  -- ONLY when NOT overflow
 ;;;
-;;; An in-memory leaf is a struct holding parallel vectors of keys/values and a
-;;; vector of overflow-first-page indices (0 = inline).  The btree works on the
-;;; decoded form, then re-encodes to a fresh page.
+;;; PACKED, LEAF-LOCAL OVERFLOW.  Values larger than the inline limit do NOT each
+;;; get their own page-aligned chain (the old layout burned a whole 4 KB page on
+;;; a 300 B value).  Instead, ALL of a leaf's overflow values are CONCATENATED,
+;;; in entry order, into a SINGLE blob stored in one overflow chain whose head is
+;;; in the leaf header.  An overflow value's slice in that blob is recovered by a
+;;; running sum of the preceding overflow entries' vlens — so the entry itself
+;;; carries no page pointer or offset, just its flag + vlen.  Because a leaf is
+;;; always rewritten as a unit under copy-on-write, its blob chain is rewritten
+;;; (repacked) and the old chain freed with it: the chain is owned 1:1 by the
+;;; leaf, so freeing is clean and no cross-leaf reference counting is needed.
+;;; Packing several values into shared pages cuts the per-value page waste that
+;;; dominated the old on-disk size.
+;;;
+;;; The previous layout used a fixed 15-byte entry header (u16 klen, u8 flags,
+;;; u32 vlen, u64 ovpage); klen/vlen are now 1 byte each for small coins and the
+;;; per-entry page pointer is gone, cutting the header from 15 to ~3 bytes.
+;;;
+;;; An in-memory leaf holds parallel vectors of keys / values / per-entry blob
+;;; offsets.  For an overflow entry VAL is a (:overflow . vlen) marker and OVPGS
+;;; holds the value's byte offset into the leaf blob; for an inline entry VAL is
+;;; the byte vector and OVPGS is 0.  BLOB-HEAD is the chain head (managed by the
+;;; btree layer, which owns the pager).
 
-(defconstant +leaf-hdr+ 3)
-(defconstant +leaf-ent-hdr+ (+ 2 1 4 8)) ; klen,flags,vlen,ovpage = 15
+(defconstant +leaf-hdr+ 11)
 (defconstant +ov-flag+ 1)
 
 (defstruct leaf
-  (keys   (make-array 0 :adjustable t :fill-pointer 0)) ; vector of byte-vectors
-  (vals   (make-array 0 :adjustable t :fill-pointer 0)) ; vector of byte-vectors (logical value)
-  (ovpgs  (make-array 0 :adjustable t :fill-pointer 0))); vector of fixnums (0=inline)
+  (keys      (make-array 0 :adjustable t :fill-pointer 0)) ; vector of byte-vectors
+  (vals      (make-array 0 :adjustable t :fill-pointer 0)) ; byte-vector (inline) or (:overflow . vlen)
+  (ovpgs     (make-array 0 :adjustable t :fill-pointer 0)) ; blob byte-offset (overflow) or 0 (inline)
+  (blob-head 0))                                           ; overflow-blob chain head (0 = none)
 
 (defun decode-leaf (buf)
-  "Decode a leaf page into a LEAF struct.  Inline values are copied out; for
-   overflow entries VAL holds NIL (length is recoverable from VLEN if needed —
-   but we record the overflow page and re-read on demand) and OVPG is set."
+  "Decode a leaf page into a LEAF struct.  Inline values are copied out; for an
+   overflow entry VAL holds a (:overflow . vlen) marker and OVPGS holds the
+   value's byte offset into the leaf's overflow blob (chain head in BLOB-HEAD)."
   (let* ((count (rd-u16 buf 1))
-         (lf (make-leaf))
-         (off +leaf-hdr+))
+         (lf (make-leaf :blob-head (rd-u64 buf 3)))
+         (off +leaf-hdr+)
+         (blob-off 0))
     (dotimes (i count lf)
-      (let* ((klen (rd-u16 buf off))
-             (flags (aref buf (+ off 2)))
-             (vlen (rd-u32 buf (+ off 3)))
-             (ovpage (rd-u64 buf (+ off 7)))
-             (kstart (+ off +leaf-ent-hdr+))
-             (key (subseq buf kstart (+ kstart klen)))
-             (overflowp (logtest flags +ov-flag+)))
-        (vector-push-extend key (leaf-keys lf))
-        (cond (overflowp
-               (vector-push-extend (cons :overflow vlen) (leaf-vals lf))
-               (vector-push-extend ovpage (leaf-ovpgs lf))
-               (setf off (+ kstart klen)))
-              (t
-               (let ((vstart (+ kstart klen)))
-                 (vector-push-extend (subseq buf vstart (+ vstart vlen))
-                                     (leaf-vals lf))
-                 (vector-push-extend 0 (leaf-ovpgs lf))
-                 (setf off (+ vstart vlen)))))))))
+      (let ((flags (aref buf off)))
+        (incf off)
+        (multiple-value-bind (klen o1) (rd-varint buf off)
+          (multiple-value-bind (vlen o2) (rd-varint buf o1)
+            (let* ((overflowp (logtest flags +ov-flag+))
+                   (kstart o2)
+                   (key (subseq buf kstart (+ kstart klen))))
+              (vector-push-extend key (leaf-keys lf))
+              (cond
+                (overflowp
+                 (vector-push-extend (cons :overflow vlen) (leaf-vals lf))
+                 (vector-push-extend blob-off (leaf-ovpgs lf))
+                 (incf blob-off vlen)
+                 (setf off (+ kstart klen)))
+                (t
+                 (let ((vstart (+ kstart klen)))
+                   (vector-push-extend (subseq buf vstart (+ vstart vlen))
+                                       (leaf-vals lf))
+                   (vector-push-extend 0 (leaf-ovpgs lf))
+                   (setf off (+ vstart vlen))))))))))))
 
-(defun leaf-entry-bytes (klen vlen overflowp)
-  "On-page byte cost of a leaf entry."
-  (+ +leaf-ent-hdr+ klen (if overflowp 0 vlen)))
+(defun leaf-entry-bytes (klen vlen overflowp &optional (ovpage 0))
+  "On-page byte cost of a leaf entry (flags + varint header + key + inline val).
+   OVPAGE is accepted for call-site symmetry but no longer stored per entry."
+  (declare (ignore ovpage))
+  (+ 1                                  ; flags
+     (varint-size klen)
+     (varint-size vlen)
+     klen
+     (if overflowp 0 vlen)))
 
 (defun encode-leaf (lf buf)
-  "Serialize LEAF LF into a zeroed page buffer BUF.  VALS entries that are a
-   (:overflow . vlen) cons are written as overflow (with the OVPG); byte-vector
-   vals are written inline.  Returns BUF."
+  "Serialize LEAF LF into a zeroed page buffer BUF.  Writes the blob-chain head
+   into the header; overflow entries write only flags+klen+vlen+key (their value
+   lives in the leaf's overflow blob).  Returns BUF."
   (fill buf 0)
   (setf (aref buf 0) +pt-leaf+)
   (let ((count (length (leaf-keys lf)))
         (off +leaf-hdr+))
     (wr-u16 buf 1 count)
+    (wr-u64 buf 3 (leaf-blob-head lf))
     (dotimes (i count buf)
       (let* ((key (aref (leaf-keys lf) i))
              (val (aref (leaf-vals lf) i))
-             (ovpage (aref (leaf-ovpgs lf) i))
-             (overflowp (and (consp val) (eq (car val) :overflow)))
+             (overflowp (overflow-val-p val))
              (klen (length key))
-             (vlen (if overflowp (cdr val) (length val))))
-        (wr-u16 buf off klen)
-        (setf (aref buf (+ off 2)) (if overflowp +ov-flag+ 0))
-        (wr-u32 buf (+ off 3) vlen)
-        (wr-u64 buf (+ off 7) (if overflowp ovpage 0))
-        (let ((kstart (+ off +leaf-ent-hdr+)))
-          (replace buf key :start1 kstart)
-          (cond (overflowp (setf off (+ kstart klen)))
-                (t (replace buf val :start1 (+ kstart klen))
-                   (setf off (+ kstart klen vlen)))))))))
+             (vlen (if overflowp (overflow-val-len val) (length val))))
+        (setf (aref buf off) (if overflowp +ov-flag+ 0))
+        (incf off)
+        (setf off (wr-varint buf off klen))
+        (setf off (wr-varint buf off vlen))
+        (replace buf key :start1 off)
+        (incf off klen)
+        (unless overflowp
+          (replace buf val :start1 off)
+          (incf off vlen))))))
+
+;;; An overflow value in a decoded leaf is one of two markers:
+;;;   (:overflow . vlen)        — value still lives in the leaf's on-disk blob
+;;;                               (offset in OVPGS); used by the lazy read paths.
+;;;   (:overflow-bytes . bytes) — value materialized in RAM (loaded or freshly
+;;;                               inserted); the source for repacking the blob.
+(declaim (inline overflow-val-p))
+(defun overflow-val-p (val)
+  (and (consp val) (member (car val) '(:overflow :overflow-bytes) :test #'eq) t))
+
+(defun overflow-val-len (val)
+  (if (eq (car val) :overflow-bytes) (length (cdr val)) (cdr val)))
+
+;;; ---- in-page leaf probe (lookup without fully decoding the leaf) -------
+;;;
+;;; A point lookup only needs whether KEY is present and, if so, its inline
+;;; value bytes or overflow handle.  Walking the encoded entries in sorted order
+;;; and comparing keys in place avoids allocating a fresh byte-vector for every
+;;; value on every get (the common spend-check hot path).  Entries are sorted
+;;; ascending, so we stop early once a stored key exceeds KEY.
+
+(defun buf-key-cmp (buf koff klen key)
+  "Compare the KLEN bytes of BUF at KOFF against byte-vector KEY.
+   Returns -1, 0, or 1 for stored<key, stored=key, stored>key."
+  (let* ((lk (length key))
+         (m (min klen lk)))
+    (dotimes (i m)
+      (let ((x (aref buf (+ koff i))) (y (aref key i)))
+        (cond ((< x y) (return-from buf-key-cmp -1))
+              ((> x y) (return-from buf-key-cmp 1)))))
+    (cond ((< klen lk) -1) ((> klen lk) 1) (t 0))))
+
+(defun leaf-probe (buf key)
+  "Scan encoded leaf BUF for KEY.  Returns NIL if absent, else
+   (values t vlen overflowp blob-offset val-start blob-head): for an overflow
+   value, BLOB-OFFSET is its byte offset into the leaf's overflow blob and
+   BLOB-HEAD is that blob's chain head; for an inline value, VAL-START is its
+   in-buffer byte offset.  Entries are sorted, so we stop early once a stored
+   key exceeds KEY."
+  (let ((count (rd-u16 buf 1))
+        (blob-head (rd-u64 buf 3))
+        (off +leaf-hdr+)
+        (blob-off 0))
+    (dotimes (i count nil)
+      (let ((flags (aref buf off)))
+        (incf off)
+        (multiple-value-bind (klen o1) (rd-varint buf off)
+          (multiple-value-bind (vlen o2) (rd-varint buf o1)
+            (let* ((overflowp (logtest flags +ov-flag+))
+                   (kstart o2)
+                   (cmp (buf-key-cmp buf kstart klen key)))
+              (cond
+                ((zerop cmp)
+                 (return-from leaf-probe
+                   (values t vlen overflowp blob-off (+ kstart klen) blob-head)))
+                ((plusp cmp)
+                 (return-from leaf-probe nil))
+                (t
+                 (when overflowp (incf blob-off vlen))
+                 (setf off (+ kstart klen (if overflowp 0 vlen))))))))))))
 
 ;;; ---- INTERIOR page -----------------------------------------------------
 ;;;

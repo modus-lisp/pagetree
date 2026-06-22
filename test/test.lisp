@@ -355,10 +355,10 @@
                      (2 ; interior
                       (let ((it (bt::decode-interior buf)))
                         (loop for c across (bt::interior-children it) do (walk-tree c))))
-                     (3 ; leaf — also follow overflow chains
+                     (3 ; leaf — also follow its packed overflow blob chain
                       (let ((lf (bt::decode-leaf buf)))
-                        (loop for ov across (bt::leaf-ovpgs lf)
-                              when (plusp ov) do (walk-overflow ov))))))))
+                        (when (plusp (bt::leaf-blob-head lf))
+                          (walk-overflow (bt::leaf-blob-head lf)))))))))
              (walk-overflow (n)
                (loop while (plusp n)
                      do (setf (gethash n seen) t)
@@ -544,6 +544,95 @@
     all))
 
 ;;; ---------------------------------------------------------------------
+;;;  Test 5 — on-disk compactness (packed overflow)
+;;; ---------------------------------------------------------------------
+;;;
+;;; A UTXO-like bulk load (36-byte keys; ~95% small 30-80 B values, ~5% large
+;;; 300-3000 B "script" values) over the mem device, then a walk of the LIVE
+;;; tree to assert: (a) the live store is comfortably under the old one-page-per-
+;;; overflow-value design's footprint, and (b) overflow is genuinely PACKED —
+;;; the live overflow pages are far fewer than the number of large values (which
+;;; one-page-per-value could never achieve).
+
+(declaim (inline %sm64))
+(defun %sm64 (x)
+  (let* ((z (logand (+ x #x9e3779b97f4a7c15) #xffffffffffffffff)))
+    (setf z (logand (* (logxor z (ash z -30)) #xbf58476d1ce4e5b9) #xffffffffffffffff))
+    (setf z (logand (* (logxor z (ash z -27)) #x94d049bb133111eb) #xffffffffffffffff))
+    (logxor z (ash z -31))))
+
+(defun %utxo-key (i)
+  (let ((k (make-array 36 :element-type '(unsigned-byte 8))))
+    (dotimes (w 4)
+      (let ((h (%sm64 (logxor i (* w #x1111111111111111)))))
+        (dotimes (b 8) (setf (aref k (+ (* w 8) b)) (logand (ash h (* -8 b)) #xff)))))
+    k))
+
+(defun %utxo-val (i)
+  (let* ((h (%sm64 (logxor i #x5555555555555555)))
+         (largep (zerop (mod i 20)))
+         (len (if largep (+ 300 (mod h 2700)) (+ 30 (mod h 50))))
+         (v (make-array len :element-type '(unsigned-byte 8))))
+    (dotimes (b len v) (setf (aref v b) (logand (ash (%sm64 (+ h b)) -17) #xff)))))
+
+(defun compactness-test (&key (n 40000))
+  "Bulk-load a UTXO-like dataset and assert compact, PACKED on-disk layout."
+  (let* ((dev (dev:make-mem-device))
+         (store (open-over-device dev))
+         (large-count 0))
+    (loop for base from 0 below n by 8000 do
+      (pt:with-write-txn (tx store)
+        (loop for i from base below (min n (+ base 8000)) do
+          (when (zerop (mod i 20)) (incf large-count))
+          (pt:tput tx (%utxo-key i) (%utxo-val i)))))
+    (pt:close-store store)
+    ;; reopen and walk the live tree
+    (let* ((s (open-over-device dev))
+           (bt (pagetree::store-btree s))
+           (pager (pagetree::store-pager s))
+           (leaves 0) (interiors 0) (ovpages 0) (ovvals 0)
+           (seen (make-hash-table)))
+      (labels ((walk-blob (p)
+                 (loop while (plusp p) do
+                   (incf ovpages)
+                   (multiple-value-bind (next chunk)
+                       (bt::decode-overflow-chunk (pager:pager-get pager p))
+                     (declare (ignore chunk))
+                     (setf p next))))
+               (walk (m)
+                 (when (and (plusp m) (not (gethash m seen)))
+                   (setf (gethash m seen) t)
+                   (let ((buf (pager:pager-get pager m)))
+                     (case (aref buf 0)
+                       (2 (incf interiors)
+                          (let ((it (bt::decode-interior buf)))
+                            (loop for c across (bt::interior-children it) do (walk c))))
+                       (3 (incf leaves)
+                          (let ((lf (bt::decode-leaf buf)))
+                            (loop for v across (bt::leaf-vals lf)
+                                  when (and (consp v) (eq (car v) :overflow)) do (incf ovvals))
+                            (when (plusp (bt::leaf-blob-head lf))
+                              (walk-blob (bt::leaf-blob-head lf))))))))))
+        (walk (bt:btree-root bt)))
+      (let* ((live (+ leaves interiors ovpages 2)) ; +2 meta slots
+             (bpe (/ (* live (dev:dev-page-size dev)) (float n))))
+        (format t "~&  compactness-test: ~d entries, ~d live pages ~
+                   (leaf ~d, int ~d, overflow ~d for ~d large vals) => ~,1f B/entry~%"
+                n live leaves interiors ovpages ovvals bpe)
+        ;; (a) clearly under the old one-page-per-overflow-value footprint.  That
+        ;; design alone spent >= one 4 KB page per large value PLUS the leaves; on
+        ;; this workload it measured ~317 B/entry live.  We require a clear win.
+        (chk (< bpe 300)
+             "compactness: ~,1f B/entry live < 300 (old design ~~317)" bpe)
+        ;; (b) overflow is PACKED: far fewer overflow pages than large values
+        ;; (one-page-per-value would need >= OVVALS pages).
+        (chk (and (> ovvals 0) (< ovpages ovvals))
+             "compactness: overflow packed (~d pages for ~d large values)"
+             ovpages ovvals))
+      (pt:close-store s))
+    t))
+
+;;; ---------------------------------------------------------------------
 ;;;  Runner
 ;;; ---------------------------------------------------------------------
 
@@ -561,6 +650,8 @@
     (churn-test :seed 4242)
     (format t "~&[crash recovery on a reused persisted freelist]~%")
     (churn-crash-test :seed 700)
+    (format t "~&[compactness: UTXO-like bulk load, packed overflow]~%")
+    (compactness-test)
     (format t "~&----------------------------------~%")
     (format t "~&checks: ~d   failures: ~d   => ~:[FAIL~;PASS~]~%"
             *checks* *fails* (zerop *fails*))
