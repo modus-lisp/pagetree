@@ -49,6 +49,7 @@
 (defconstant +pt-interior+ 2)
 (defconstant +pt-leaf+     3)
 (defconstant +pt-overflow+ 4)
+(defconstant +pt-freelist+ 5)
 
 (declaim (inline page-type))
 (defun page-type (buf) (aref buf 0))
@@ -293,6 +294,51 @@
   (let ((next (rd-u64 buf 1))
         (len (rd-u32 buf 9)))
     (values next (subseq buf +ov-hdr+ (+ +ov-hdr+ len)))))
+
+;;; ---- FREELIST page -----------------------------------------------------
+;;;
+;;; A persisted chunk of the free-page set, chained when it exceeds one page.
+;;; The META's FREELIST-HEAD points at the first page; FREE-COUNT is the total
+;;; number of free indices across the whole chain (a redundancy check).
+;;;
+;;;   off 0  u8   type (+pt-freelist+)
+;;;       1  u64  next-page   (0 = last chunk in the chain)
+;;;       9  u32  count       (number of u64 entries ON THIS page)
+;;;      13  ...  count * u64 free page indices (little-endian)
+;;;
+;;; Freelist pages are NOT checksummed individually: they are made durable in the
+;;; same pager-sync as the tree data (BEFORE the meta), and only become live when
+;;; the meta that references them becomes live (the atomic commit point).  A crash
+;;; before the meta swap leaves the old meta + its old freelist chain live and
+;;; intact; the newly written freelist pages are simply unreferenced free space.
+
+(defconstant +fl-hdr+ 13)
+(defun freelist-capacity ()
+  "Number of u64 page-index entries one freelist page can hold."
+  (floor (- +page-size+ +fl-hdr+) 8))
+
+(defun encode-freelist (buf next indices start count)
+  "Write one freelist chunk into zeroed BUF: NEXT chain pointer, then COUNT
+   entries taken from sequence INDICES beginning at START.  Returns BUF."
+  (fill buf 0)
+  (setf (aref buf 0) +pt-freelist+)
+  (wr-u64 buf 1 next)
+  (wr-u32 buf 9 count)
+  (let ((off +fl-hdr+))
+    (dotimes (i count buf)
+      (wr-u64 buf off (aref indices (+ start i)))
+      (incf off 8))))
+
+(defun decode-freelist-chunk (buf)
+  "Return (values next-page list-of-indices) for one freelist chunk."
+  (let ((next (rd-u64 buf 1))
+        (count (rd-u32 buf 9))
+        (out '())
+        (off +fl-hdr+))
+    (dotimes (i count)
+      (push (rd-u64 buf off) out)
+      (incf off 8))
+    (values next (nreverse out))))
 
 ;;; ---- key comparison ----------------------------------------------------
 

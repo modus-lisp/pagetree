@@ -30,6 +30,12 @@
   (entry-count 0)
   (high-water +first-data-page+) ; pages [0, high-water) are owned by the store
   (live-slot +meta-slot-0+)      ; which meta slot is currently live
+  ;; The on-disk freelist chain referenced by the LAST COMMITTED meta.  Like
+  ;; committed-tree pages, these pages are still live until the NEXT commit's meta
+  ;; supersedes them, so they must be deferred (pending-frees), never reused, until
+  ;; that commit is durable.
+  (committed-freelist-head 0)
+  (committed-free-count 0)
   ;; CoW + freelist hazard control.  Pages belonging to the LAST COMMITTED tree
   ;; must NOT be reused until AFTER this txn commits (the live meta still points
   ;; at them; reusing+overwriting them before commit would corrupt the recovery
@@ -65,6 +71,27 @@
   "Decode the meta in SLOT, or NIL if absent/torn."
   (decode-meta (pager:pager-get pager slot)))
 
+(defun load-freelist-chain (pager head)
+  "Walk the on-disk freelist chain starting at page HEAD (0 = empty) and return
+   a list of all free page indices it records."
+  (let ((out '())
+        (p head))
+    (loop while (/= p 0)
+          do (multiple-value-bind (next indices)
+                 (decode-freelist-chunk (pager:pager-get pager p))
+               (setf out (nconc indices out))
+               (setf p next)))
+    out))
+
+(defun restore-freelist (bt)
+  "Load the persisted free set into the pager so freed pages are reused across
+   sessions.  The freelist-chain pages THEMSELVES are NOT free (they hold the
+   list) — they belong to the committed state and are reclaimed only on the next
+   commit, so they must not appear in the restored free set."
+  (let ((free (load-freelist-chain (btree-pager bt)
+                                   (btree-committed-freelist-head bt))))
+    (pager::pager-set-freelist (btree-pager bt) free)))
+
 (defun btree-open (pager)
   "Open (or bootstrap) the tree over PAGER.  Picks the valid-checksum meta with
    the highest txn-id from the two slots; bootstraps an empty tree if neither is
@@ -87,12 +114,16 @@
                  ((>= (meta-txn-id m0) (meta-txn-id m1))
                   (values m0 +meta-slot-0+))
                  (t (values m1 +meta-slot-1+)))
-         (make-btree :pager pager
-                     :root (meta-root m)
-                     :txn-id (meta-txn-id m)
-                     :entry-count (meta-entry-count m)
-                     :high-water (max +first-data-page+ (meta-high-water m))
-                     :live-slot slot))))))
+         (let ((bt (make-btree :pager pager
+                               :root (meta-root m)
+                               :txn-id (meta-txn-id m)
+                               :entry-count (meta-entry-count m)
+                               :high-water (max +first-data-page+ (meta-high-water m))
+                               :live-slot slot
+                               :committed-freelist-head (meta-freelist-head m)
+                               :committed-free-count (meta-free-count m))))
+           (restore-freelist bt)
+           bt))))))
 
 ;; btree-root is the defstruct accessor, which is exactly what the API exports.
 
@@ -724,38 +755,146 @@
             val)))))
 
 ;;; ====================================================================
+;;;  Persistent freelist — serialize the free set, commit-atomic
+;;; ====================================================================
+;;;
+;;; THE FREE SET AS OF THIS COMMIT.  Three disjoint groups of pages become free
+;;; (or stay free) when this txn commits:
+;;;   R = the pager freelist now      — pages already free in the committed state
+;;;                                     (reusable RIGHT NOW; not in the old tree).
+;;;   P = pending-frees this txn      — committed-tree pages we freed; still live
+;;;                                     under the OLD meta, so NOT reusable yet.
+;;;   O = old freelist-chain pages    — they hold the OLD meta's freelist; also
+;;;                                     still live under the OLD meta, NOT reusable.
+;;; After this commit's meta is durable, all of R∪P∪O are free and reusable.
+;;;
+;;; SELF-ALLOCATION SAFETY.  Storing the set itself consumes pages (the freelist
+;;; pages), and we must write them BEFORE the meta (same sync as the tree data).
+;;; A page we write pre-meta MUST NOT be one the OLD live meta still references —
+;;; else a crash before the meta swap would corrupt OLD-meta recovery.  So the
+;;; freelist-page storage may come ONLY from R (free in the committed state) or
+;;; from a fresh dev-grow — exactly what btree-alloc/pager-alloc draw from; never
+;;; from P or O.  Those allocations are txn-allocated (unreferenced by any meta),
+;;; so they are safe pre-meta writes.
+;;;
+;;; CONVERGENCE.  Let S = R∪P∪O (the candidate free set).  We must pick K
+;;; freelist pages and persist F = S minus whichever of those K came out of S
+;;; (alloc from R removes from S; a grown page does not).  K must satisfy
+;;; ceil(|F| / cap) <= K.  Since drawing a freelist page from S shrinks |F| by 1
+;;; while adding 1 to K, both sides move the right way; iterating K upward from
+;;; ceil(|S|/cap) converges immediately.  We compute K against the worst case
+;;; (none drawn from S, |F| = |S|), so K is always sufficient regardless of how
+;;; many allocations actually grew the device; any slack just leaves the last
+;;; freelist page partly empty (or one spare page on the chain), reclaimed next
+;;; commit.
+
+(defun compute-free-set (bt)
+  "The set S = R∪P∪O of pages free as of this commit, as a list (no dups; the
+   three groups are disjoint by construction)."
+  (let ((s (pager::pager-freelist-indices (btree-pager bt))))   ; R
+    (dolist (n (btree-pending-frees bt)) (push n s))            ; P
+    ;; O — the old committed freelist chain pages (the pages themselves, which
+    ;; held the previous free set; they are now reclaimable).
+    (let ((p (btree-committed-freelist-head bt)))
+      (loop while (/= p 0)
+            do (multiple-value-bind (next idx)
+                   (decode-freelist-chunk (pager:pager-get (btree-pager bt) p))
+                 (declare (ignore idx))
+                 (push p s)
+                 (setf p next))))
+    s))
+
+(defun freelist-pages-needed (n cap)
+  "How many freelist pages K to persist N free indices, accounting for the fact
+   that each freelist page we draw from the free set would itself shrink N.  We
+   size for the WORST case (no page drawn from the set), so K is always enough."
+  (if (zerop n) 0 (ceiling n cap)))
+
+(defun write-freelist (bt)
+  "Serialize the free set as of this commit into a fresh on-disk freelist chain.
+   Returns (values head count) for the new META.  Pages for the chain are
+   allocated via BTREE-ALLOC (drawn from R or a fresh grow — never from P/O), so
+   writing them pre-meta cannot corrupt OLD-meta recovery.  Self-allocation-safe
+   per the convergence note above."
+  (let* ((cap (freelist-capacity))
+         (s (compute-free-set bt))
+         (k (freelist-pages-needed (length s) cap)))
+    (when (zerop k)
+      (return-from write-freelist (values 0 0)))
+    ;; Allocate the K chain pages first.  Each alloc may consume a page from S
+    ;; (if it came from R, it's an EQ member of S) — remove those from the set we
+    ;; persist so we never record a page that now holds the freelist itself.
+    (let ((chain (loop repeat k collect (btree-alloc bt)))
+          (taken (make-hash-table)))
+      (dolist (n chain) (setf (gethash n taken) t))
+      (let* ((free (remove-if (lambda (n) (gethash n taken)) s))
+             (free-vec (coerce free 'vector))
+             (count (length free-vec)))
+        ;; Distribute COUNT entries across the K pages (<= cap each).  K was sized
+        ;; for the worst case so it always fits; the tail page may be short/empty.
+        (loop with off = 0
+              for tail on chain
+              for page = (car tail)
+              for next = (if (cdr tail) (cadr tail) 0)
+              for this = (min cap (max 0 (- count off)))
+              do (let ((buf (pager:pager-get (btree-pager bt) page)))
+                   (encode-freelist buf next free-vec off this)
+                   (pager:pager-dirty (btree-pager bt) page))
+                 (incf off this))
+        (values (first chain) count)))))
+
+;;; ====================================================================
 ;;;  Commit — flush, sync, swap meta, sync
 ;;; ====================================================================
 
 (defun btree-commit (bt)
-  "Atomically commit the current tree state.  Flush+sync all data pages, then
-   write the new META into the inactive slot and flush+sync — the commit point."
+  "Atomically commit the current tree state.  Serialize the free set into a fresh
+   on-disk freelist chain, flush+sync all data + freelist pages, then write the
+   new META (referencing that chain) into the inactive slot and flush+sync — the
+   commit point.  The freelist becomes live atomically with the meta."
   (let* ((pager (btree-pager bt))
          (new-txn (1+ (btree-txn-id bt)))
-         (target (if (= (btree-live-slot bt) +meta-slot-0+) +meta-slot-1+ +meta-slot-0+))
-         (m (make-meta :txn-id new-txn
-                       :root (btree-root bt)
-                       :entry-count (btree-entry-count bt)
-                       :high-water (btree-high-water bt))))
-    ;; 1. all tree/data pages durable BEFORE the meta references them
-    (pager:pager-flush pager)
-    (pager:pager-sync pager)
-    ;; 2. write the new meta into the inactive slot.  The two meta slots are
-    ;;    FIXED page locations (0/1) — not CoW-relocatable — so we encode into
-    ;;    the slot's buffer and dirty it in the same synchronous step (nothing
-    ;;    reads or evicts between, and a torn write fails the checksum on reopen,
-    ;;    falling back to the other slot).
-    (let ((buf (pager:pager-get pager target)))
-      (encode-meta m buf)
-      (pager:pager-dirty pager target))
-    ;; 3. the commit point
-    (pager:pager-flush pager)
-    (pager:pager-sync pager)
-    (setf (btree-txn-id bt) new-txn
-          (btree-live-slot bt) target)
-    ;; The just-committed meta no longer references the OLD tree's pages, and the
-    ;; meta swap is durable — so the deferred frees are now safe to reuse.
-    (dolist (n (btree-pending-frees bt)) (pager:pager-free pager n))
-    (setf (btree-pending-frees bt) '())
-    (clrhash (btree-txn-allocated bt))
-    bt))
+         (target (if (= (btree-live-slot bt) +meta-slot-0+) +meta-slot-1+ +meta-slot-0+)))
+    ;; 1a. serialize the free set into a fresh freelist chain (allocates only from
+    ;;     R / fresh grow — never from the still-live P/O pages).
+    (multiple-value-bind (fl-head fl-count) (write-freelist bt)
+      (let ((m (make-meta :txn-id new-txn
+                          :root (btree-root bt)
+                          :freelist-head fl-head
+                          :free-count fl-count
+                          :entry-count (btree-entry-count bt)
+                          :high-water (btree-high-water bt))))
+        ;; 1b. all tree/data/freelist pages durable BEFORE the meta references them
+        (pager:pager-flush pager)
+        (pager:pager-sync pager)
+        ;; 2. write the new meta into the inactive slot.  The two meta slots are
+        ;;    FIXED page locations (0/1) — not CoW-relocatable — so we encode into
+        ;;    the slot's buffer and dirty it in the same synchronous step (nothing
+        ;;    reads or evicts between, and a torn write fails the checksum on
+        ;;    reopen, falling back to the other slot).
+        (let ((buf (pager:pager-get pager target)))
+          (encode-meta m buf)
+          (pager:pager-dirty pager target))
+        ;; 3. the commit point
+        (pager:pager-flush pager)
+        (pager:pager-sync pager)
+        (setf (btree-txn-id bt) new-txn
+              (btree-live-slot bt) target)
+        ;; The just-committed meta no longer references the OLD tree's pages, the
+        ;; OLD freelist chain, or the now-superseded deferred frees — and the meta
+        ;; swap is durable — so all deferred pages (P) AND the old freelist chain
+        ;; (O) are now safe to reuse.  Return them to the pager freelist; that
+        ;; in-memory set now matches exactly the free set we just persisted.
+        (dolist (n (btree-pending-frees bt)) (pager:pager-free pager n))
+        (let ((p (btree-committed-freelist-head bt)))
+          (loop while (/= p 0)
+                do (multiple-value-bind (next idx)
+                       (decode-freelist-chunk (pager:pager-get pager p))
+                     (declare (ignore idx))
+                     (pager:pager-free pager p)
+                     (setf p next))))
+        (setf (btree-pending-frees bt) '()
+              (btree-committed-freelist-head bt) fl-head
+              (btree-committed-free-count bt) fl-count)
+        (clrhash (btree-txn-allocated bt))
+        bt))))

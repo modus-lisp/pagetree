@@ -176,3 +176,20 @@
   "Device durability barrier."
   (dev:dev-sync (pager-device p))
   (values))
+
+;;; -------------------------------------------------------------------------
+;;; Persistent-freelist support.  The freelist is in-memory here; the btree
+;;; layer serializes/restores it across reopen.  These let it read the current
+;;; reusable set and (re)load one parsed from disk on open.  Order does not
+;;; matter — the set is a set.
+;;; -------------------------------------------------------------------------
+(defun pager-freelist-indices (p)
+  "A fresh list of the page indices currently free (reusable) in this pager."
+  (copy-list (pager-freelist p)))
+
+(defun pager-set-freelist (p indices)
+  "Replace the in-memory freelist with INDICES (a list of page indices).  Used on
+   open to restore the persisted free set so freed pages are reused across
+   sessions."
+  (setf (pager-freelist p) (copy-list indices))
+  (values))

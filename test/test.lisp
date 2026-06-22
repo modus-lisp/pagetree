@@ -329,6 +329,221 @@
     (pt:close-store store)))
 
 ;;; ---------------------------------------------------------------------
+;;;  Test 3 — persistent free-page reclamation (P2)
+;;; ---------------------------------------------------------------------
+;;;
+;;; Many rounds of (open -> insert a batch -> delete a batch -> commit -> close)
+;;; over the SAME device.  Because the freelist now PERSISTS across reopen, freed
+;;; pages are reused session-to-session, so under steady-state churn the device
+;;; page count must stay BOUNDED — it must NOT grow roughly linearly with rounds.
+;;; We assert: (a) data parity holds after every round (including after reopen),
+;;; (b) the page count is bounded, and (c) the persisted free set is internally
+;;; consistent (no page both free and live; no duplicates).
+
+(defun live-pages (store)
+  "The set (hash-table page-index->t) of pages reachable from the live meta:
+   the tree + the live freelist chain + the meta slots."
+  (let* ((bt (pagetree::store-btree store))
+         (pager (pagetree::store-pager store))
+         (seen (make-hash-table)))
+    (setf (gethash 0 seen) t (gethash 1 seen) t)         ; meta slots
+    (labels ((walk-tree (n)
+               (when (and (plusp n) (not (gethash n seen)))
+                 (setf (gethash n seen) t)
+                 (let ((buf (pager:pager-get pager n)))
+                   (case (aref buf 0)
+                     (2 ; interior
+                      (let ((it (bt::decode-interior buf)))
+                        (loop for c across (bt::interior-children it) do (walk-tree c))))
+                     (3 ; leaf — also follow overflow chains
+                      (let ((lf (bt::decode-leaf buf)))
+                        (loop for ov across (bt::leaf-ovpgs lf)
+                              when (plusp ov) do (walk-overflow ov))))))))
+             (walk-overflow (n)
+               (loop while (plusp n)
+                     do (setf (gethash n seen) t)
+                        (multiple-value-bind (next chunk) (bt::decode-overflow-chunk (pager:pager-get pager n))
+                          (declare (ignore chunk))
+                          (setf n next))))
+             (walk-freelist (n)
+               (loop while (plusp n)
+                     do (setf (gethash n seen) t)
+                        (multiple-value-bind (next idx) (bt::decode-freelist-chunk (pager:pager-get pager n))
+                          (declare (ignore idx))
+                          (setf n next)))))
+      (walk-tree (bt:btree-root bt))
+      (walk-freelist (bt::btree-committed-freelist-head bt)))
+    seen))
+
+(defun freelist-consistent-p (store)
+  "Reopen-derived check: the persisted free set is disjoint from the live page
+   set, has no duplicates, and every index is in-range.  Returns T on success."
+  (let* ((bt (pagetree::store-btree store))
+         (pager (pagetree::store-pager store))
+         (pc (dev:dev-page-count (pagetree::store-device store)))
+         (free (bt::load-freelist-chain pager (bt::btree-committed-freelist-head bt)))
+         (live (live-pages store))
+         (seen (make-hash-table))
+         (ok t))
+    (dolist (n free)
+      (when (gethash n seen) (setf ok nil))      ; duplicate in freelist
+      (setf (gethash n seen) t)
+      (when (or (< n bt::+first-data-page+) (>= n pc)) (setf ok nil)) ; out of range
+      (when (gethash n live) (setf ok nil)))     ; free AND live => corruption
+    ok))
+
+(defun churn-test (&key (rounds 60) (batch 80) (seed 4242) (verbose t))
+  "Reopen-churn: dozens of rounds of insert/delete over ONE device, asserting
+   data parity, a consistent persisted freelist, and BOUNDED page growth."
+  (let* ((*seed* (if (zerop seed) 1 seed))
+         (dev (dev:make-mem-device))
+         (model (make-model))
+         (live-keys (make-array 0 :adjustable t :fill-pointer 0))
+         (counts '()))
+    (dotimes (r rounds)
+      (let ((store (open-over-device dev)))
+        ;; INSERT a fresh batch of keys (mix small + overflow values)
+        (pt:with-write-txn (txn store)
+          (dotimes (j batch)
+            (let ((k (rand-bytes 6 18))
+                  (v (if (< (rnd 100) 15) (rand-bytes 1500 5000) (rand-bytes 0 40))))
+              (pt:tput txn k v)
+              (model-put model k v)
+              (vector-push-extend k live-keys))))
+        ;; DELETE a batch (drop ~ a batch's worth of existing keys, so the live
+        ;; set stays roughly steady => steady-state churn).
+        (pt:with-write-txn (txn store)
+          (dotimes (j batch)
+            (when (> (length live-keys) 0)
+              (let* ((idx (rnd (length live-keys)))
+                     (k (aref live-keys idx)))
+                (pt:tdel txn k)
+                (model-del model k)
+                ;; swap-remove from live-keys
+                (setf (aref live-keys idx) (aref live-keys (1- (length live-keys))))
+                (decf (fill-pointer live-keys))))))
+        (pt:close-store store))
+      (push (dev:dev-page-count dev) counts)
+      ;; reopen and verify parity + freelist consistency every few rounds
+      (when (zerop (mod (1+ r) 10))
+        (let ((store (open-over-device dev)))
+          (check-parity store model (format nil "churn round ~d" (1+ r)))
+          (chk (freelist-consistent-p store)
+               "churn round ~d: persisted freelist consistent (disjoint from live, no dups)"
+               (1+ r))
+          (pt:close-store store))))
+    (setf counts (nreverse counts))
+    ;; --- BOUNDED GROWTH: page count must not grow ~linearly with rounds. ---
+    ;; A leaking store would add ~constant pages PER round (file grows linearly).
+    ;; With reclamation the count plateaus.  Compare the average growth across the
+    ;; SECOND HALF of the run to a generous per-round threshold: with reclamation
+    ;; the second-half slope is ~0; a linear leak would be many pages/round.
+    (let* ((mid (floor (length counts) 2))
+           (first-half-max (reduce #'max (subseq counts 0 mid)))
+           (early (nth mid counts))
+           (late (car (last counts)))
+           (slope (/ (- late early) (max 1 (- (1- (length counts)) mid)))))
+      (when verbose
+        (format t "~&  churn-test: ~d rounds x ~d ins/~d del; page counts: ~a~%"
+                rounds batch batch counts)
+        (format t "  churn-test: first-half max=~d  second-half slope=~,3f pages/round~%"
+                first-half-max slope))
+      ;; (a) the device stayed bounded — total pages never exceeded a small ceiling
+      ;;     proportional to the working set (NOT to the number of rounds).  With
+      ;;     reclamation the whole run fits in ~ one batch's worth of pages; we use
+      ;;     a generous ceiling that a linear leak (>= ~5 pages/round * 60 rounds
+      ;;     = 300+) would blow straight through.
+      (chk (< (car (last counts)) (* 6 batch))
+           "bounded growth: final page count ~d < ~d (no linear leak across reopens)"
+           (car (last counts)) (* 6 batch))
+      ;; (b) steady-state: the second-half slope is essentially flat (a real leak
+      ;;     would keep the slope near the per-round alloc count, several pages).
+      (chk (< slope 1)
+           "bounded growth: steady-state slope ~,3f pages/round < 1 (reclamation works)"
+           slope))
+    t))
+
+;;; ---------------------------------------------------------------------
+;;;  Test 4 — crash recovery with reopen churn (freelist round-trips)
+;;; ---------------------------------------------------------------------
+;;;
+;;; Like crash-test, but FIRST drives several reopen+churn rounds so the store is
+;;; running on a PERSISTED, reused freelist when the doomed txn crashes.  Proves
+;;; the recovered meta and its freelist stay mutually consistent even when the
+;;; crash lands mid-commit on top of a reclaimed free set.
+
+(defun churn-then-crash-one (n &key (seed 555) (warmup-rounds 8) (batch 40))
+  "Warm up with reopen-churn (so the freelist is persisted + reused), then attempt
+   a doomed txn crashing at the Nth write.  Reopen and assert: committed state
+   intact, doomed txn all-or-nothing, scan strictly sorted, AND the recovered
+   freelist is consistent with the recovered meta.  Returns (values ok did-fault)."
+  (let* ((*seed* (if (zerop seed) 1 seed))
+         (dev (dev:make-mem-device))
+         (model (make-model))
+         (live-keys (make-array 0 :adjustable t :fill-pointer 0))
+         (ok t) (did-fault nil))
+    ;; --- warmup: reopen-churn to build a persisted, reused freelist ---
+    (dotimes (r warmup-rounds)
+      (let ((store (open-over-device dev)))
+        (pt:with-write-txn (txn store)
+          (dotimes (j batch)
+            (let ((k (concatenate '(simple-array (unsigned-byte 8) (*)) #(#x00) (rand-bytes 1 12)))
+                  (v (if (< (rnd 100) 20) (rand-bytes 1500 4000) (rand-bytes 0 40))))
+              (pt:tput txn k v) (model-put model k v) (vector-push-extend k live-keys))))
+        (pt:with-write-txn (txn store)
+          (dotimes (j (floor batch 2))
+            (when (> (length live-keys) 0)
+              (let* ((idx (rnd (length live-keys))) (k (aref live-keys idx)))
+                (pt:tdel txn k) (model-del model k)
+                (setf (aref live-keys idx) (aref live-keys (1- (length live-keys))))
+                (decf (fill-pointer live-keys))))))
+        (pt:close-store store)))
+    ;; --- the doomed txn (disjoint 0xFF key space), crashing at write N ---
+    (let ((committed-ref (model-sorted model))
+          (doomed '())
+          (store (open-over-device dev)))
+      (dotimes (j 30)
+        (push (cons (concatenate '(simple-array (unsigned-byte 8) (*)) (vector #xff j) (rand-bytes 1 8))
+                    (if (evenp j) (rand-bytes 1500 4000) (rand-bytes 0 60)))
+              doomed))
+      (setf doomed (nreverse doomed))
+      (setf (dev::mem-fail-after dev) n (dev::mem-writes dev) 0)
+      (handler-case
+          (pt:with-write-txn (txn store)
+            (dolist (kv doomed) (pt:tput txn (car kv) (cdr kv))))
+        (error () (setf did-fault t)))
+      (setf (dev::mem-fail-after dev) nil)
+      ;; --- reopen over the same device and verify ---
+      (let* ((store2 (open-over-device dev))
+             (scan (scan-store store2))
+             (rec (make-hash-table :test 'equalp)))
+        (dolist (p scan) (setf (gethash (coerce (car p) 'list) rec) (cdr p)))
+        (dolist (e committed-ref)
+          (let ((rv (gethash (coerce (car e) 'list) rec)))
+            (unless (and rv (bv= rv (cdr e))) (setf ok nil))))
+        (let ((present 0))
+          (dolist (kv doomed) (when (gethash (coerce (car kv) 'list) rec) (incf present)))
+          (unless (or (= present 0) (= present (length doomed))) (setf ok nil)))
+        (loop for (a b) on scan while b do (unless (bv< (car a) (car b)) (setf ok nil)))
+        ;; the recovered freelist must be consistent with the recovered meta
+        (unless (freelist-consistent-p store2) (setf ok nil))
+        (pt:close-store store2)))
+    (values ok did-fault)))
+
+(defun churn-crash-test (&key (seed 700))
+  "Fuzz the doomed-commit fault point on a freelist-active (warmed-up) store."
+  (let ((all t) (faulted 0) (tested 0))
+    (loop for n from 1 to 120 do
+      (incf tested)
+      (multiple-value-bind (ok did-fault) (churn-then-crash-one n :seed (+ seed n))
+        (when did-fault (incf faulted))
+        (unless ok (setf all nil) (chk nil "churn+crash recovery failed at fault N=~d" n))))
+    (chk all "churn+crash: recovery survived all ~d fuzzed fault points" tested)
+    (chk (> faulted 0) "churn+crash: faults actually fired (~d/~d points)" faulted tested)
+    (format t "~&  churn-crash-test: ~d/~d fault points landed mid-write~%" faulted tested)
+    all))
+
+;;; ---------------------------------------------------------------------
 ;;;  Runner
 ;;; ---------------------------------------------------------------------
 
@@ -342,6 +557,10 @@
     (model-test :seed 24681 :ops 4000)
     (format t "~&[crash recovery: fuzzed fault points]~%")
     (crash-test :seed 1000)
+    (format t "~&[persistent freelist: reopen-churn bounded growth]~%")
+    (churn-test :seed 4242)
+    (format t "~&[crash recovery on a reused persisted freelist]~%")
+    (churn-crash-test :seed 700)
     (format t "~&----------------------------------~%")
     (format t "~&checks: ~d   failures: ~d   => ~:[FAIL~;PASS~]~%"
             *checks* *fails* (zerop *fails*))
