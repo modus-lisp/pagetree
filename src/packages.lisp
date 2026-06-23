@@ -15,6 +15,8 @@
    #:tput #:tget #:tdel
    ;; batched apply (fast sorted bulk put/delete — staging-buffer flush)
    #:tapply-batch
+   ;; bottom-up bulk build (fast from-empty load of a large sorted dataset)
+   #:tbulk-build
    ;; ordered cursor (for set-digest scans)
    #:tcursor #:cursor-first #:cursor-next #:cursor-key #:cursor-value
    ;; conditions
@@ -49,4 +51,6 @@
    #:+page-size+ #:btree-open #:btree-lookup #:btree-insert #:btree-delete
    #:btree-commit #:btree-root #:btree-cursor
    ;; batched apply (sorted bulk insert/delete in one CoW pass)
-   #:btree-apply-batch #:btree-insert-batch))
+   #:btree-apply-batch #:btree-insert-batch
+   ;; bottom-up bulk build (build a fresh tree from sorted input in one pass)
+   #:btree-bulk-build #:btree-bulk-build-vector))

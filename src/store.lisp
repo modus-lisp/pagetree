@@ -171,6 +171,44 @@
     (pagetree.btree:btree-apply-batch (%bt txn) vec :sorted sorted))
   t)
 
+(defun tbulk-build (txn ops &key sorted (leaf-fill 0.70) (interior-fill 0.90)
+                                 (flush-every 8192))
+  "Bulk-build the store's tree from OPS in one BOTTOM-UP sequential pass — the fast
+   path for loading a LARGE dataset into an EMPTY store (migrating or rebuilding a
+   UTXO set, IBD from a checkpoint, etc.).  Unlike TPUT/TAPPLY-BATCH, which descend
+   the tree per key, this writes every page exactly once: O(N) sequential writes
+   instead of O(N·height) descents+copies, so it does not degrade as the tree
+   grows — the cure for the random-key bulk-load wall.
+
+   OPS is a sequence of (KEY . VAL) conses (VAL a byte vector); keys/values may be
+   any (unsigned-byte 8) sequence (coerced as needed).  Unless :SORTED is T, OPS is
+   sorted ascending and duplicate keys coalesced (last wins) first; pass :SORTED T
+   only when OPS is ALREADY a simple-vector sorted ascending with unique keys and
+   no deletes.  LEAF-FILL/INTERIOR-FILL are the per-page target fill fractions
+   (headroom left for later incremental inserts); FLUSH-EVERY bounds peak RAM
+   during the build.  Requires a write txn AND an EMPTY store (no committed data);
+   commits with the enclosing write txn (does not commit itself)."
+  (unless (eq (txn-mode txn) :write)
+    (error 'pagetree-error :message "tbulk-build requires a write transaction"))
+  (let ((vec (if sorted
+                 (if (typep ops 'simple-vector) ops (coerce ops 'simple-vector))
+                 ;; normalize key/val byte types; the btree layer sorts + coalesces.
+                 (let ((out (make-array (length ops))) (i 0))
+                   (map nil (lambda (op)
+                              (setf (aref out i)
+                                    (cons (%as-bytes (car op))
+                                          (if (eq (cdr op) :delete)
+                                              :delete
+                                              (%as-bytes (cdr op)))))
+                              (incf i))
+                        ops)
+                   out))))
+    (pagetree.btree:btree-bulk-build-vector (%bt txn) vec :sorted sorted
+                                            :leaf-fill leaf-fill
+                                            :interior-fill interior-fill
+                                            :flush-every flush-every))
+  t)
+
 (defun tdel (txn key)
   "Delete KEY if present.  Requires a write txn."
   (unless (eq (txn-mode txn) :write)

@@ -850,6 +850,130 @@
     all))
 
 ;;; ---------------------------------------------------------------------
+;;;  Test 7 — bulk-build equivalence (NEW: tbulk-build / btree-bulk-build)
+;;; ---------------------------------------------------------------------
+;;;
+;;; The bottom-up bulk loader MUST produce a tree holding the IDENTICAL logical
+;;; KV mapping as inserting the same entries one-by-one with tput in key order —
+;;; same ordered scan AND same set-digest (the cl-consensus-style ordered content
+;;; commitment).  The PHYSICAL page partition legitimately differs (denser leaves;
+;;; that is the whole point), so we assert logical/read-path equivalence + tree
+;;; well-formedness, and that the bulk-built tree SURVIVES A REOPEN (proving the
+;;; build commits durably through the normal no-WAL double-meta path).
+
+(defun apply-ops-bulk (store ops)
+  "Bulk-build STORE (must be empty) from OPS (list of (key . val)) in one txn."
+  (pt:with-write-txn (txn store)
+    (pagetree::tbulk-build txn ops)))
+
+(defun bulk-equiv-one (&key (seed 1) (n 4000) (big-prob 10))
+  "Build the SAME unique-key dataset two ways — per-key tput vs bulk-build — over
+   fresh stores; assert identical ordered scan + set digest, that the bulk tree is
+   well-formed, and that it survives a reopen over its own device."
+  (let ((*seed* (if (zerop seed) 1 seed))
+        (s-key (pt:open-store nil))
+        (s-bulk (pt:open-store nil))
+        (used (make-hash-table :test 'equalp))
+        (ops '())
+        (ok t))
+    (flet ((some-val ()
+             (if (< (rnd 100) big-prob) (rand-bytes 1400 7000) (rand-bytes 0 50))))
+      (dotimes (i n)
+        (let ((k (if (< (rnd 100) big-prob) (rand-bytes 200 1100) (rand-bytes 1 30))))
+          (unless (gethash (coerce k 'list) used)
+            (setf (gethash (coerce k 'list) used) t)
+            (push (cons k (some-val)) ops))))
+      (setf ops (nreverse ops))
+      (apply-ops-per-key s-key ops)
+      (apply-ops-bulk    s-bulk ops)
+      (let ((ref-scan (scan-store s-key))
+            (ref-dig (set-digest s-key))
+            (dev (pagetree::store-device s-bulk)))
+        (unless (pairs-equal (scan-store s-bulk) ref-scan) (setf ok nil))
+        (unless (= (set-digest s-bulk) ref-dig) (setf ok nil))
+        (unless (tree-wellformed-p s-bulk) (setf ok nil))
+        ;; reopen the bulk store over the same device — the build must be durable.
+        (pt:close-store s-bulk)
+        (let ((s2 (open-over-device dev)))
+          (unless (pairs-equal (scan-store s2) ref-scan) (setf ok nil))
+          (unless (= (set-digest s2) ref-dig) (setf ok nil))
+          (unless (tree-wellformed-p s2) (setf ok nil))
+          (pt:close-store s2)))
+      (pt:close-store s-key)
+      ok)))
+
+(defun bulk-equiv-test ()
+  "Fuzz bulk-build equivalence across seeds, plus a UTXO-like load and edge cases."
+  (let ((all t))
+    (dolist (seed '(1 7 42 1234 99999))
+      (unless (bulk-equiv-one :seed seed :n 4000)
+        (setf all nil) (chk nil "bulk-build equivalence failed (seed ~d)" seed)))
+    ;; UTXO-like: 36-byte keys, ~5% large "script" values — the real workload the
+    ;; loader exists for.  Unique keys by construction.
+    (let ((s-key (pt:open-store nil)) (s-bulk (pt:open-store nil))
+          (ops '()) (m (make-hash-table :test 'equalp)))
+      (dotimes (i 20000)
+        (let ((k (%utxo-key i)))
+          (unless (gethash (coerce k 'list) m)
+            (setf (gethash (coerce k 'list) m) t)
+            (push (cons k (%utxo-val i)) ops))))
+      (apply-ops-per-key s-key ops)
+      (apply-ops-bulk    s-bulk ops)
+      (unless (and (pairs-equal (scan-store s-key) (scan-store s-bulk))
+                   (= (set-digest s-key) (set-digest s-bulk))
+                   (tree-wellformed-p s-bulk))
+        (setf all nil) (chk nil "bulk-build equivalence failed (UTXO-like 20k)"))
+      (pt:close-store s-key) (pt:close-store s-bulk))
+    ;; edge: empty input => empty tree
+    (let ((s (pt:open-store nil)))
+      (apply-ops-bulk s '())
+      (chk (null (scan-store s)) "bulk-build: empty input => empty tree")
+      (pt:close-store s))
+    ;; edge: singleton input
+    (let ((s-key (pt:open-store nil)) (s-bulk (pt:open-store nil))
+          (ops (list (cons #(5 5) #(1 2 3)))))
+      (apply-ops-per-key s-key ops) (apply-ops-bulk s-bulk ops)
+      (chk (and (pairs-equal (scan-store s-key) (scan-store s-bulk))
+                (tree-wellformed-p s-bulk))
+           "bulk-build: singleton input equivalent to per-key")
+      (pt:close-store s-key) (pt:close-store s-bulk))
+    ;; overflow-heavy build (forces packed overflow chains under the bulk path)
+    (let ((s-key (pt:open-store nil)) (s-bulk (pt:open-store nil))
+          (*seed* 8181) (raw '()) (m (make-hash-table :test 'equalp)) (ops '()))
+      (dotimes (i 600)
+        (push (cons (rand-bytes 8 36)
+                    (if (evenp i) (rand-bytes 3000 9000) (rand-bytes 0 40)))
+              raw))
+      (dolist (op (nreverse raw))
+        (unless (gethash (coerce (car op) 'list) m)
+          (setf (gethash (coerce (car op) 'list) m) t)
+          (push op ops)))
+      (apply-ops-per-key s-key ops) (apply-ops-bulk s-bulk ops)
+      (chk (and (pairs-equal (scan-store s-key) (scan-store s-bulk))
+                (= (set-digest s-key) (set-digest s-bulk))
+                (tree-wellformed-p s-bulk))
+           "bulk-build: overflow-heavy build equivalent to per-key")
+      (pt:close-store s-key) (pt:close-store s-bulk))
+    ;; unsorted + duplicate-key input: tbulk-build sorts + coalesces (last wins),
+    ;; so it must match a per-key apply of the SAME ops in input order.
+    (let ((s-key (pt:open-store nil)) (s-bulk (pt:open-store nil)) (*seed* 4711)
+          (ops '()))
+      (dotimes (i 1500)
+        (push (cons (rand-bytes 4 20)
+                    (if (zerop (mod i 13)) (rand-bytes 1500 5000) (rand-bytes 0 40)))
+              ops))
+      ;; deliberately leave duplicates AND unsorted order in OPS.
+      (apply-ops-per-key s-key ops)      ; last write wins, applied in order
+      (apply-ops-bulk    s-bulk ops)     ; sorts + coalesces last-wins internally
+      (chk (and (pairs-equal (scan-store s-key) (scan-store s-bulk))
+                (= (set-digest s-key) (set-digest s-bulk))
+                (tree-wellformed-p s-bulk))
+           "bulk-build: unsorted+duplicate input sorts/coalesces like per-key")
+      (pt:close-store s-key) (pt:close-store s-bulk))
+    (chk all "bulk-build: tree logically identical to per-key path across fuzz cases")
+    all))
+
+;;; ---------------------------------------------------------------------
 ;;;  Runner
 ;;; ---------------------------------------------------------------------
 
@@ -871,6 +995,8 @@
     (compactness-test)
     (format t "~&[batch-apply: tree byte-identical to per-key path]~%")
     (batch-equiv-test)
+    (format t "~&[bulk-build: bottom-up loader logically identical to per-key path]~%")
+    (bulk-equiv-test)
     (format t "~&----------------------------------~%")
     (format t "~&checks: ~d   failures: ~d   => ~:[FAIL~;PASS~]~%"
             *checks* *fails* (zerop *fails*))

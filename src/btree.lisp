@@ -919,6 +919,173 @@
                     (vector-push-extend ch (interior-children parent)))
            (setf it parent)))))))
 
+;;; ====================================================================
+;;;  Bulk build  (bottom-up, sequential — the fast from-empty loader)
+;;; ====================================================================
+;;;
+;;; BTREE-INSERT and BTREE-APPLY-BATCH both DESCEND the tree per key (or per
+;;; per-child op-run): for a from-empty load of N entries with RANDOM keys
+;;; scattered across a growing tree, that is ~O(N·height) page touches and CoW
+;;; copies — the cost that makes a 168M-coin UTXO migration crawl (~800 ops/s and
+;;; falling as the tree grows).  When the ENTIRE dataset is available and can be
+;;; SORTED up front, we can do far better: build the tree BOTTOM-UP in one
+;;; sequential pass, writing every page EXACTLY ONCE and never descending.  Pack
+;;; the sorted entries left-to-right into leaves; from the resulting
+;;; (leaf-page . min-key) list build one interior level; repeat until a single
+;;; root remains.  Cost is O(N) sequential page writes — the leaf encoder runs
+;;; once per leaf, the interior encoder once per interior, and no key is ever
+;;; routed.  Dirty pages are flushed to the device periodically so peak RAM is
+;;; bounded by FLUSH-EVERY pages, not by the dataset size.
+;;;
+;;; Crash-safety is unchanged: nothing is durable until BTREE-COMMIT writes the
+;;; single new meta; a crash mid-build leaves the OLD (empty) meta live and the
+;;; half-written pages are unreferenced free tail, reclaimed/overwritten on retry.
+;;;
+;;; The result is a VALID B+tree holding exactly the input mapping: its physical
+;;; page partition differs from incremental insertion (denser, balanced leaves)
+;;; but the ordered key/value content — hence every lookup, the cursor scan, and
+;;; the set-digest — is identical.  Separators are copies of subtree min-keys
+;;; (standard B+tree bulk load), so routing matches INTERIOR-CHILD-INDEX exactly:
+;;; child[i] holds keys < keys[i] = min-key of child[i+1]'s subtree.
+
+(defun %bulk-build-leaf-level (bt next-fn leaf-cap flush-state)
+  "Pull (KEY . VAL) conses from NEXT-FN (sorted ascending, unique) and pack them
+   left-to-right into leaves, each filled to at most LEAF-CAP bytes (LEAF-CAP is
+   already clamped to <= one page; a single entry always fits a page by the inline
+   gate, so this never overflows a page).  Calls FLUSH-STATE after closing each
+   leaf.  Returns (values level count): LEVEL a list of (page-index . min-key) in
+   ascending order, COUNT the total number of entries."
+  (let ((level '())
+        (count 0)
+        (cur (make-empty-leaf))
+        (cur-bytes +leaf-hdr+)
+        (cur-min nil)
+        (prev-key nil))
+    (flet ((close-leaf ()
+             (when (> (length (leaf-keys cur)) 0)
+               (let ((pg (cow-leaf bt cur)))
+                 (push (cons pg cur-min) level)
+                 (funcall flush-state))
+               (setf cur (make-empty-leaf) cur-bytes +leaf-hdr+ cur-min nil))))
+      (loop
+        (let ((op (funcall next-fn)))
+          (when (null op) (return))
+          (let ((key (car op)) (val (cdr op)))
+            (when (and prev-key (not (key< prev-key key)))
+              (error "btree-bulk-build: input keys not strictly ascending"))
+            (setf prev-key key)
+            (multiple-value-bind (stored ovpg) (materialize-value bt key val)
+              (let* ((overflowp (overflow-val-p stored))
+                     (vlen (if overflowp (length (cdr stored)) (length stored)))
+                     (esz (leaf-entry-bytes (length key) vlen overflowp)))
+                ;; close the current leaf before it would exceed the fill target
+                ;; (but always keep at least one entry per leaf — a lone oversized
+                ;; entry lands in its own leaf, still <= a page by the inline gate).
+                (when (and (> (length (leaf-keys cur)) 0)
+                           (> (+ cur-bytes esz) leaf-cap))
+                  (close-leaf))
+                (when (zerop (length (leaf-keys cur)))
+                  (setf cur-min (copy-seq key)))
+                (leaf-vector-insert cur (length (leaf-keys cur)) key stored ovpg)
+                (incf cur-bytes esz)
+                (incf count))))))
+      (close-leaf))
+    (values (nreverse level) count)))
+
+(defun %bulk-build-interior-level (bt level int-cap flush-state)
+  "Group the (PAGE . MIN-KEY) entries of LEVEL (ascending, length >= 2) into
+   interior nodes, each at most INT-CAP bytes (clamped <= one page).  The first
+   child of a node carries no separator; each subsequent child contributes its
+   subtree MIN-KEY as the separator preceding it; the node's own min-key is its
+   first child's min-key (carried up to the parent level).  Calls FLUSH-STATE
+   after closing each node.  Returns the parent level: (PAGE . MIN-KEY) ascending."
+  (let ((out '())
+        (cur (make-interior))
+        (cur-bytes (+ +int-hdr+ 8))     ; header + first child pointer
+        (cur-min nil)
+        (firstp t))
+    (flet ((close-int ()
+             (let ((pg (cow-interior bt cur)))
+               (push (cons pg cur-min) out)
+               (funcall flush-state))
+             (setf cur (make-interior) cur-bytes (+ +int-hdr+ 8) cur-min nil firstp t)))
+      (dolist (entry level)
+        (let ((child (car entry)) (mk (cdr entry)))
+          (cond
+            (firstp
+             (vector-push-extend child (interior-children cur))
+             (setf cur-min mk firstp nil))
+            (t
+             (let ((add (+ (interior-key-bytes (length mk)) 8)))
+               (cond
+                 ((> (+ cur-bytes add) int-cap)
+                  ;; doesn't fit: close CUR, start a fresh node with this child first.
+                  (close-int)
+                  (vector-push-extend child (interior-children cur))
+                  (setf cur-min mk firstp nil))
+                 (t
+                  (vector-push-extend (copy-seq mk) (interior-keys cur))
+                  (vector-push-extend child (interior-children cur))
+                  (incf cur-bytes add))))))))
+      (close-int))
+    (nreverse out)))
+
+(defun btree-bulk-build (bt next-fn &key (leaf-fill 0.70) (interior-fill 0.90)
+                                         (flush-every 8192))
+  "Build a FRESH B+tree in BT from a sorted, ascending, duplicate-free stream of
+   (KEY . VAL) conses delivered by NEXT-FN — a thunk returning the next cons or NIL
+   at end of stream (VAL a byte vector; deletes are meaningless against an empty
+   tree).  BT MUST be empty (root 0, entry-count 0).  Builds the leaf level then
+   each interior level bottom-up (see the section header), encoding every page
+   exactly once.  LEAF-FILL / INTERIOR-FILL are target fill fractions per page —
+   headroom is left so a subsequent incremental insert need not immediately split.
+   FLUSH-EVERY bounds the dirty-page working set (dirty pages are written to the
+   device every FLUSH-EVERY node allocations, after which they are clean and
+   evictable).  Sets BT's ROOT and ENTRY-COUNT; does NOT commit (caller commits).
+   NEXT-FN must yield keys/values it will not mutate afterward."
+  (unless (and (zerop (btree-root bt)) (zerop (btree-entry-count bt)))
+    (error "btree-bulk-build requires an empty tree (root 0, no entries)"))
+  (let* ((leaf-cap (min +page-size+ (max (1+ +leaf-hdr+)
+                                         (floor (* leaf-fill +page-size+)))))
+         (int-cap  (min +page-size+ (max (+ +int-hdr+ 16)
+                                         (floor (* interior-fill +page-size+)))))
+         (since 0))
+    (flet ((flush-state ()
+             (incf since)
+             (when (>= since flush-every)
+               (pager:pager-flush (btree-pager bt))
+               (setf since 0))))
+      (multiple-value-bind (level count)
+          (%bulk-build-leaf-level bt next-fn leaf-cap #'flush-state)
+        (cond
+          ((null level)
+           (setf (btree-root bt) 0 (btree-entry-count bt) 0))
+          (t
+           ;; lift level-by-level until a single root node remains.
+           (loop while (cdr level)
+                 do (setf level (%bulk-build-interior-level bt level int-cap #'flush-state)))
+           (setf (btree-root bt) (car (first level))
+                 (btree-entry-count bt) count)))))
+    ;; flush the tail dirty pages now (commit will sync) so the post-build cache
+    ;; is immediately back within budget.
+    (pager:pager-flush (btree-pager bt))
+    bt))
+
+(defun btree-bulk-build-vector (bt ops &key sorted (leaf-fill 0.70)
+                                            (interior-fill 0.90) (flush-every 8192))
+  "Bulk-build BT from OPS, a sequence of (KEY . VAL) conses.  When :SORTED is NIL
+   OPS is sorted ascending and duplicate keys coalesced (last wins) and any :DELETE
+   ops dropped first; pass :SORTED T when OPS is ALREADY a simple-vector sorted
+   ascending with unique keys and no deletes.  Convenience over BTREE-BULK-BUILD."
+  (let* ((vec (cond (sorted (if (typep ops 'simple-vector) ops (coerce ops 'simple-vector)))
+                    (t (remove-if #'op-delete-p (sort-batch ops)))))
+         (n (length vec))
+         (i 0))
+    (btree-bulk-build bt
+                      (lambda () (when (< i n) (prog1 (aref vec i) (incf i))))
+                      :leaf-fill leaf-fill :interior-fill interior-fill
+                      :flush-every flush-every)))
+
 (defun btree-lookup-present-p (bt key)
   "T iff KEY exists (without reassembling overflow values).  Allocation-free
    descent: interiors and the leaf are probed in place."
