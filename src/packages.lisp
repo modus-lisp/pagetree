@@ -16,7 +16,7 @@
    ;; batched apply (fast sorted bulk put/delete — staging-buffer flush)
    #:tapply-batch
    ;; bottom-up bulk build (fast from-empty load of a large sorted dataset)
-   #:tbulk-build
+   #:tbulk-build #:tbulk-build-stream
    ;; ordered cursor (for set-digest scans)
    #:tcursor #:cursor-first #:cursor-next #:cursor-key #:cursor-value
    ;; conditions

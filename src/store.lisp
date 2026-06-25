@@ -209,6 +209,23 @@
                                             :flush-every flush-every))
   t)
 
+(defun tbulk-build-stream (txn next-fn &key (leaf-fill 0.70) (interior-fill 0.90)
+                                            (flush-every 8192))
+  "Bulk-build the store's tree from a STREAM: NEXT-FN is a thunk returning the next
+   (KEY . VALUE) cons (KEY/VALUE already (unsigned-byte 8) vectors) in STRICT
+   ascending key order with no duplicates, or NIL at end.  Same bottom-up O(N)
+   sequential build as TBULK-BUILD, but driven by a generator rather than a
+   materialized sequence — so a caller can MERGE two sorted sources (e.g. an
+   existing tree's cursor with a sorted change-set) straight into a fresh tree
+   without ever holding the whole result in RAM.  Requires a write txn AND an empty
+   store; commits with the enclosing write txn."
+  (unless (eq (txn-mode txn) :write)
+    (error 'pagetree-error :message "tbulk-build-stream requires a write transaction"))
+  (pagetree.btree:btree-bulk-build (%bt txn) next-fn
+                                   :leaf-fill leaf-fill :interior-fill interior-fill
+                                   :flush-every flush-every)
+  t)
+
 (defun tdel (txn key)
   "Delete KEY if present.  Requires a write txn."
   (unless (eq (txn-mode txn) :write)
