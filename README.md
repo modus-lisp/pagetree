@@ -13,6 +13,17 @@ Built for `cl-consensus`'s UTXO store and for modus on Raspberry-Pi-class hardwa
 matter — and where C libraries (LevelDB/LMDB/RocksDB bindings) are simply
 unavailable.
 
+## Status & disclaimer
+
+A from-scratch copy-on-write B+tree store — **not audited or formally verified
+for durability.** It is **research / educational software**; if you store data
+you care about, keep backups and test crash-recovery for your workload. No
+warranty (see [LICENSE](LICENSE)).
+
+The core is implemented and exercised by a differential-oracle test suite
+(random op sequences vs an in-RAM reference, fuzzed crash-recovery, ordered-scan
+and bulk-load equivalence). See [Build & test](#build--test).
+
 ```lisp
 (asdf:load-system "pagetree")
 
@@ -48,6 +59,43 @@ and (for cl-consensus) a byte-identical UTXO set-digest vs the existing store.
 
 See [PLAN.md](PLAN.md) for the full design.
 
-## Status
+## Build & test
 
-Design / scaffolding. Implementation in phases (see PLAN.md).
+Pure ANSI Common Lisp with **no external dependencies** (`:depends-on ()`).
+Developed on SBCL; the only platform-specific code is the file block-device
+backend, which uses standard CL streams.
+
+Load via ASDF — make the repo visible to ASDF, then load the system:
+
+```lisp
+;; Either push this directory onto the central registry…
+(push #p"/path/to/pagetree/" asdf:*central-registry*)
+;; …or symlink it into your local-projects, e.g.:
+;;   ln -s /path/to/pagetree ~/quicklisp/local-projects/pagetree
+
+(asdf:load-system "pagetree")
+```
+
+Run the test suite. The one-command runner loads the system and runs the
+differential oracle, exiting non-zero on any failure:
+
+```sh
+./run-tests.sh
+```
+
+It uses `sbcl` on `PATH` by default; override with `LISP=<impl> ./run-tests.sh`.
+
+Equivalently, from a REPL:
+
+```lisp
+(asdf:load-system "pagetree/test")
+(pagetree/test:run-tests)   ; => T iff every check passes
+```
+
+`(asdf:test-system "pagetree")` loads the test system via `test-op`; use
+`run-tests.sh` (or call `run-tests` directly) when you need a pass/fail exit
+status, since `test-op` does not itself fail the build on a check failure.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
