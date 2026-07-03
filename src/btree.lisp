@@ -203,17 +203,24 @@
 
 (defun read-overflow (bt first-page)
   "Reassemble the full blob byte vector from an overflow chain at FIRST-PAGE."
-  (let ((out (make-array 0 :element-type '(unsigned-byte 8)
-                           :adjustable t :fill-pointer 0))
+  ;; Walk the chain once collecting chunks, then copy each exactly once into a
+  ;; pre-sized buffer.  Growing an adjustable array per page is O(n^2) — every
+  ;; ADJUST-ARRAY recopies the whole accumulated blob, so a large (100+ MB) blob
+  ;; pegs a core for many minutes.  (Mirror of LEAF-PACK-BLOB's copy-once build.)
+  (let ((chunks '())
+        (total 0)
         (p first-page))
     (loop while (/= p 0)
           do (multiple-value-bind (next chunk)
                  (decode-overflow-chunk (pager:pager-get (btree-pager bt) p))
-               (let ((base (fill-pointer out)))
-                 (adjust-array out (+ base (length chunk)) :fill-pointer (+ base (length chunk)))
-                 (replace out chunk :start1 base))
+               (push chunk chunks)
+               (incf total (length chunk))
                (setf p next)))
-    (coerce out '(simple-array (unsigned-byte 8) (*)))))
+    (let ((out (make-array total :element-type '(unsigned-byte 8)))
+          (pos 0))
+      (dolist (chunk (nreverse chunks) out)
+        (replace out chunk :start1 pos)
+        (incf pos (length chunk))))))
 
 (defun read-blob-slice (bt head offset len)
   "Return the LEN-byte value at byte OFFSET within the overflow blob at chain
