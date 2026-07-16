@@ -245,6 +245,13 @@
 (defun cursor-first (cur)
   (pagetree.btree::cursor-first (cursor-inner cur)))
 
+(defun cursor-seek (cur key)
+  "Position CUR at the first entry whose key is >= KEY (lower bound).  Returns T
+   if positioned on an entry, NIL if KEY is past the last key.  The basis for
+   prefix range scans: seek to the prefix, then CURSOR-NEXT while the key still
+   has it."
+  (pagetree.btree:cursor-seek (cursor-inner cur) (%as-bytes key)))
+
 (defun cursor-next (cur)
   (pagetree.btree::cursor-next (cursor-inner cur)))
 

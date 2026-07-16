@@ -17,8 +17,8 @@
    #:tapply-batch
    ;; bottom-up bulk build (fast from-empty load of a large sorted dataset)
    #:tbulk-build #:tbulk-build-stream
-   ;; ordered cursor (for set-digest scans)
-   #:tcursor #:cursor-first #:cursor-next #:cursor-key #:cursor-value
+   ;; ordered cursor (for set-digest scans + prefix range scans)
+   #:tcursor #:cursor-first #:cursor-seek #:cursor-next #:cursor-key #:cursor-value
    ;; conditions
    #:pagetree-error #:corrupt-store))
 
@@ -49,7 +49,7 @@
   (:nicknames #:pt-btree)
   (:export
    #:+page-size+ #:btree-open #:btree-lookup #:btree-insert #:btree-delete
-   #:btree-commit #:btree-root #:btree-cursor
+   #:btree-commit #:btree-root #:btree-cursor #:cursor-seek
    ;; batched apply (sorted bulk insert/delete in one CoW pass)
    #:btree-apply-batch #:btree-insert-batch
    ;; bottom-up bulk build (build a fresh tree from sorted input in one pass)

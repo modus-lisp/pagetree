@@ -1388,6 +1388,38 @@
     (cursor-descend-left cur root)
     (cursor-skip-empty-leaves cur)))
 
+(defun leaf-lower-bound (lf key)
+  "Index of the first entry in leaf LF whose key is >= KEY (its length if none)."
+  (let ((n (length (leaf-keys lf))))
+    (dotimes (i n n)
+      (unless (key< (aref (leaf-keys lf) i) key) (return i)))))
+
+(defun cursor-seek (cur key)
+  "Position CUR at the first entry whose key is >= KEY (lower bound).  Returns T
+   if such an entry exists, NIL if KEY is past the last key.  Descends like
+   BTREE-LOOKUP, but records the next unconsumed child at each interior so that
+   CURSOR-NEXT continues the in-order walk from the seek point."
+  (let* ((bt (cursor-btree cur))
+         (page (btree-root bt)))
+    (setf (cursor-stack cur) nil (cursor-leaf cur) nil (cursor-leaf-idx cur) nil)
+    (when (zerop page) (return-from cursor-seek nil))
+    (loop
+      (let ((buf (pager:pager-get (btree-pager bt) page)))
+        (ecase (page-type buf)
+          (#.+pt-interior+
+           (let* ((it (decode-interior buf))
+                  (ci (interior-child-index it key)))
+             ;; we descend into child CI; the next subtree to visit is CI+1
+             (push (cons it (1+ ci)) (cursor-stack cur))
+             (setf page (aref (interior-children it) ci))))
+          (#.+pt-leaf+
+           (let ((lf (decode-leaf buf)))
+             (setf (cursor-leaf cur) lf
+                   (cursor-leaf-idx cur) (leaf-lower-bound lf key))
+             (return))))))
+    ;; if every key in the landing leaf is < KEY, walk on to the next subtree
+    (cursor-skip-empty-leaves cur)))
+
 (defun cursor-skip-empty-leaves (cur)
   "Ensure CUR sits on a non-empty leaf entry, advancing across empty leaves.
    Returns T if positioned on an entry, NIL if exhausted."
