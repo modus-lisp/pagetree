@@ -227,9 +227,26 @@
 
 (defun read-blob-slice (bt head offset len)
   "Return the LEN-byte value at byte OFFSET within the overflow blob at chain
-   HEAD."
-  (let ((blob (read-overflow bt head)))
-    (subseq blob offset (+ offset len))))
+   HEAD.
+
+   Walks the chain reading only each page's header, and copies only the bytes
+   of pages the slice overlaps.  It used to reassemble the WHOLE blob and then
+   SUBSEQ it -- every value packed into a leaf's blob paid for all of them, so
+   reading a file block by block was quadratic in the blob: cabinet's READ-FILE
+   of 1.8 MB took 40-55 s on modus (74 ms on SBCL, which hid it)."
+  (let ((out (make-array len :element-type '(unsigned-byte 8)))
+        (pager (btree-pager bt))
+        (p head) (pos 0) (end (+ offset len)))
+    (loop while (and (/= p 0) (< pos end))
+          do (let* ((buf (pager:pager-get pager p))
+                    (next (rd-u64 buf 1))
+                    (cend (+ pos (rd-u32 buf 9))))
+               (when (> cend offset)
+                 (let ((s (max pos offset)) (e (min cend end)))
+                   (replace out buf :start1 (- s offset)
+                                    :start2 (+ +ov-hdr+ (- s pos)) :end2 (+ +ov-hdr+ (- e pos)))))
+               (setf pos cend p next)))
+    out))
 
 (defun free-overflow (bt first-page)
   "Free every page in an overflow chain."
