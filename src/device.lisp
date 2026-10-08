@@ -19,6 +19,10 @@
   (:documentation "Append K zero pages; return the index of the first new page."))
 (defgeneric dev-page-count (dev))
 (defgeneric dev-page-size (dev))
+(defgeneric dev-note-high-water (dev hw)
+  (:documentation "The store owns pages [0, HW).  A device whose length cannot
+   say that (a fixed-size partition) starts growing at HW; others ignore it.")
+  (:method (dev hw) (declare (ignore dev hw)) nil))
 
 ;;; -------------------------------------------------------------------------
 ;;; In-RAM backend.  Pages persist for the life of the object (so a "reopen"

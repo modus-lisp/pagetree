@@ -28,10 +28,12 @@
   (:nicknames #:pt-dev)
   (:export
    #:device #:dev-read-page #:dev-write-page #:dev-sync #:dev-grow #:dev-page-count
-   #:dev-page-size #:+default-page-size+
+   #:dev-page-size #:dev-note-high-water #:+default-page-size+
    ;; backends
    #:make-mem-device          ; in-RAM (tests + fault injection)
-   #:make-file-device))       ; standard-CL-stream file backend (device-file.lisp)
+   #:make-file-device         ; standard-CL-stream file backend (device-file.lisp)
+   #:make-sector-device       ; fixed-size sector store: disk, partition (device-sector.lisp)
+   #:make-ram-sectors #:sector-device-read-only-p))
 
 ;;; Layer 1 — pager + LRU buffer cache + free-page allocator.
 (defpackage #:pagetree.pager

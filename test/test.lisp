@@ -977,6 +977,61 @@
 ;;;  Runner
 ;;; ---------------------------------------------------------------------
 
+;;; ---------------------------------------------------------------------
+;;; Sector device: a fixed-size partition at a non-zero base on a RAM disk.
+;;; ---------------------------------------------------------------------
+
+(defun sector-test ()
+  "A store on a partition of a RAM disk: write, reopen through a FRESH device
+   (so growth must resume at the persisted high-water, not at capacity), reopen
+   read-only, fill to capacity, and never touch a sector outside the partition."
+  (let ((*seed* 31))
+    (multiple-value-bind (rd wr bytes) (pt-dev:make-ram-sectors 2048)
+      (fill bytes #xA5)                       ; a previous tenant's bytes
+      (flet ((dev (&key (writable t))
+               (pt-dev:make-sector-device :read-sectors rd
+                                          :write-sectors (and writable wr)
+                                          :base 1000 :sectors 800)))   ; 100 pages
+        (let ((model (make-hash-table :test #'equalp)))
+          (let ((store (pt:open-store nil :device (dev))))
+            (dotimes (i 300)
+              (let ((k (rand-bytes 4 12)) (v (rand-bytes 1 300)))
+                (setf (gethash k model) v)
+                (pt:with-write-txn (txn store) (pt:tput txn k v))))
+            (pt:close-store store))
+          (let* ((d (dev)) (store (pt:open-store nil :device d)))
+            (chk (< (pt-dev:dev-page-count d) 100)
+                 "sector: reopened device grows from the high-water, not capacity")
+            (pt:with-read-txn (txn store)
+              (chk (loop for k being the hash-keys of model using (hash-value v)
+                         always (bv= (pt:tget txn k) v))
+                   "sector: every key survives a reopen through a fresh device"))
+            (let ((k (rand-bytes 4 12)) (v (rand-bytes 1 300)))
+              (setf (gethash k model) v)
+              (pt:with-write-txn (txn store) (pt:tput txn k v)))
+            (pt:close-store store))
+          (let ((store (pt:open-store nil :device (dev :writable nil))))
+            (pt:with-read-txn (txn store)
+              (chk (loop for k being the hash-keys of model using (hash-value v)
+                         always (bv= (pt:tget txn k) v))
+                   "sector: read-only device reads the whole store"))
+            (chk (handler-case (progn (pt:with-write-txn (txn store)
+                                        (pt:tput txn #(1) #(2)))
+                                      nil)
+                   (error () t))
+                 "sector: read-only device refuses a commit"))
+          (let ((store (pt:open-store nil :device (dev))))
+            (chk (handler-case
+                     (progn (dotimes (i 1000)
+                              (pt:with-write-txn (txn store)
+                                (pt:tput txn (rand-bytes 4 12) (rand-bytes 2000 3000))))
+                            nil)
+                   (error () t))
+                 "sector: a full partition signals instead of overrunning")))
+        (chk (and (every (lambda (b) (= b #xA5)) (subseq bytes 0 (* 1000 512)))
+                  (every (lambda (b) (= b #xA5)) (subseq bytes (* 1800 512))))
+             "sector: no byte outside the partition changed")))))
+
 (defun run-tests ()
   (let ((*fails* 0) (*checks* 0))
     (format t "~&== pagetree differential oracle ==~%")
@@ -997,6 +1052,8 @@
     (batch-equiv-test)
     (format t "~&[bulk-build: bottom-up loader logically identical to per-key path]~%")
     (bulk-equiv-test)
+    (format t "~&[sector device: a partition of a RAM disk]~%")
+    (sector-test)
     (format t "~&----------------------------------~%")
     (format t "~&checks: ~d   failures: ~d   => ~:[FAIL~;PASS~]~%"
             *checks* *fails* (zerop *fails*))

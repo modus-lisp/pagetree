@@ -33,14 +33,16 @@
 ;;;  open / close
 ;;; ---------------------------------------------------------------------
 
-(defun open-store (path &key page-size cache-bytes create)
-  "Open (or create) a store.  PATH NIL => in-RAM (mem device); otherwise a file
-   device.  Returns a STORE."
+(defun open-store (path &key page-size cache-bytes create device)
+  "Open (or create) a store.  DEVICE, if given, is used as is (a sector device
+   over a disk partition, say); otherwise PATH NIL => in-RAM (mem device) and a
+   pathname => a file device.  Returns a STORE."
   (declare (ignore create))
   (let* ((ps (or page-size pagetree.device:+default-page-size+))
-         (device (if (null path)
-                     (pagetree.device:make-mem-device :page-size ps)
-                     (pagetree.device:make-file-device path :page-size ps :create t)))
+         (device (cond (device)
+                       ((null path) (pagetree.device:make-mem-device :page-size ps))
+                       (t (pagetree.device:make-file-device path :page-size ps
+                                                                 :create t))))
          (pager (if cache-bytes
                     (pagetree.pager:make-pager device :cache-bytes cache-bytes)
                     (pagetree.pager:make-pager device)))

@@ -73,6 +73,7 @@
                         :entry-count 0
                         :high-water +first-data-page+
                         :live-slot +meta-slot-1+))) ; so first commit lands in slot 0
+    (dev:dev-note-high-water (pagetree.pager::pager-device pager) +first-data-page+)
     ;; Persist the empty tree as txn 1 in slot 0.
     (btree-commit bt)
     bt))
@@ -132,6 +133,8 @@
                                :live-slot slot
                                :committed-freelist-head (meta-freelist-head m)
                                :committed-free-count (meta-free-count m))))
+           (dev:dev-note-high-water (pagetree.pager::pager-device pager)
+                                    (btree-high-water bt))
            (restore-freelist bt)
            bt))))))
 

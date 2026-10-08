@@ -20,6 +20,7 @@
                  ;; Layer 0 — block device (the only platform seam)
                  (:file "device")        ; protocol + in-RAM backend
                  (:file "device-file")   ; standard-CL-stream file backend
+                 (:file "device-sector") ; fixed-size sector store (disk/partition/RAM)
                  ;; Layer 1 — pager + LRU buffer cache + free-page allocator
                  (:file "pager")
                  ;; Layer 2 — copy-on-write B+tree + KV API
