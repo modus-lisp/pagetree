@@ -282,9 +282,35 @@
     (dotimes (i (length (interior-keys it)) sz)
       (incf sz (interior-key-bytes (length (aref (interior-keys it) i)))))))
 
+;;; THE BLOB CAP.  A leaf's overflow values share ONE packed blob (node.lisp), and
+;;; any insert that touches an overflow value rewrites that blob whole -- read,
+;;; slice, repack.  Splitting only on the ENCODED size (keys + entry headers) let
+;;; a leaf collect hundreds of overflow values, because they cost the page a few
+;;; header bytes each: appending a 1.8 MB file as 451 4 KB blocks re-read 214 MB
+;;; of blob (122x the file), O(n^2), and took 314 s on a Pi Zero 2 W.  So a leaf
+;;; is ALSO overfull once its packed overflow bytes pass +LEAF-BLOB-CAP+: every
+;;; insert then copies at most about a cap, packing still works inside a leaf,
+;;; and nothing on disk changes -- a leaf over the cap in an existing store just
+;;; splits the next time it is written.  16 pages: that 1.8 MB file re-reads 12x
+;;; its size (not 122x) and takes ~22% more pages than one unbounded blob, since
+;;; sequential appends leave half-full leaves; 8 pages was 6x for +46%.
+(defconstant +leaf-blob-cap+ (* 16 +page-size+))
+
+(defun leaf-overflow-bytes (lf)
+  "Bytes of LF's overflow values, i.e. the size of its packed blob."
+  (let ((sz 0))
+    (loop for v across (leaf-vals lf)
+          when (overflow-val-p v) do (incf sz (overflow-val-len v)))
+    sz))
+
+(defun leaf-entry-overflow-bytes (lf i)
+  (let ((v (aref (leaf-vals lf) i)))
+    (if (overflow-val-p v) (overflow-val-len v) 0)))
+
 (defun leaf-overfull-p (lf)
   (and (> (length (leaf-keys lf)) 1)
-       (> (leaf-encoded-size lf) +page-size+)))
+       (or (> (leaf-encoded-size lf) +page-size+)
+           (> (leaf-overflow-bytes lf) +leaf-blob-cap+))))
 
 (defun interior-overfull-p (it)
   (and (> (length (interior-keys it)) 1)
@@ -388,29 +414,45 @@
    re-split on the next insert (which would thrash fill downward).  A single
    oversized entry still lands alone in its own part: NPARTS and the hard page
    cap accommodate it."
+  ;; Two budgets, both hard: the encoded page (+PAGE-SIZE+) and the packed
+  ;; overflow blob (+LEAF-BLOB-CAP+).  NPARTS covers whichever needs more parts,
+  ;; and each part is balanced toward its share of BOTH totals.
   (let* ((n (length (leaf-keys lf)))
          (total (- (leaf-encoded-size lf) +leaf-hdr+))
-         (nparts (max 2 (ceiling (leaf-encoded-size lf) +page-size+)))
+         (ov-total (leaf-overflow-bytes lf))
+         (nparts (max 2 (ceiling (leaf-encoded-size lf) +page-size+)
+                        (ceiling ov-total +leaf-blob-cap+)))
          (target (ceiling total nparts))
+         ;; balance the blob too only when the BLOB forced this split: a
+         ;; page-driven split balancing a few KB of overflow cut parts early
+         ;; whenever a large value landed (compactness-test: +40% leaf pages)
+         (ov-target (if (> ov-total +leaf-blob-cap+)
+                        (ceiling ov-total nparts)
+                        most-positive-fixnum))
          (leaves '())
          (cur (make-empty-leaf))
          (cur-bytes +leaf-hdr+)
+         (cur-ov 0)
          (made 1))
     (flet ((roll ()
              (push cur leaves)
-             (setf cur (make-empty-leaf) cur-bytes +leaf-hdr+)
+             (setf cur (make-empty-leaf) cur-bytes +leaf-hdr+ cur-ov 0)
              (incf made)))
       (dotimes (i n)
-        (let ((esz (leaf-entry-size lf i)))
+        (let ((esz (leaf-entry-size lf i))
+              (eov (leaf-entry-overflow-bytes lf i)))
           (when (and (> (length (leaf-keys cur)) 0)
                      (or (> (+ cur-bytes esz) +page-size+)          ; hard page cap
+                         (> (+ cur-ov eov) +leaf-blob-cap+)         ; hard blob cap
                          (and (< made nparts)                       ; balance target
-                              (> (+ cur-bytes esz) (+ +leaf-hdr+ target)))))
+                              (or (> (+ cur-bytes esz) (+ +leaf-hdr+ target))
+                                  (> (+ cur-ov eov) ov-target)))))
             (roll))
           (vector-push-extend (aref (leaf-keys lf) i) (leaf-keys cur))
           (vector-push-extend (aref (leaf-vals lf) i) (leaf-vals cur))
           (vector-push-extend (aref (leaf-ovpgs lf) i) (leaf-ovpgs cur))
-          (incf cur-bytes esz)))
+          (incf cur-bytes esz)
+          (incf cur-ov eov)))
       (push cur leaves))
     (setf leaves (nreverse leaves))
     (values leaves
@@ -1247,6 +1289,12 @@
       (when (/= ba 0) (free-overflow bt ba))
       (when (/= bb 0) (free-overflow bt bb)))
     (cond
+      ;; NOT gated on +LEAF-BLOB-CAP+: refusing a merge for the blob sends the
+      ;; delete to BORROW, whose new separator can outgrow the parent interior
+      ;; page, and the delete path cannot split an interior (found with the cap
+      ;; set to one page).  A delete only merges a nearly empty leaf, so the
+      ;; result is at most about one cap plus an entry, and the next insert into
+      ;; it splits on the cap.
       ((<= (combined-leaf-size la lb) +page-size+)
        ;; MERGE rp into lp
        (loop for i below (length (leaf-keys lb))
