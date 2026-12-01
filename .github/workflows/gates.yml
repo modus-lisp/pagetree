@@ -1,0 +1,27 @@
+name: gates
+on: [push, pull_request, workflow_dispatch]
+
+# ONE PLATFORM ON PURPOSE — portable Common Lisp, no FFI, no sb-posix, no mmap: the
+# only platform seam is the block device, over standard CL streams.  The repos that
+# genuinely differ per platform say so in their own workflows.
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    # A hang is a failure, not a 6-hour run.
+    timeout-minutes: 15
+    # The Lisp every step and every bin/ command runs on.
+    env:
+      LISP: sbcl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: pagetree
+          submodules: recursive
+
+      - name: Install SBCL
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq sbcl
+
+      # No Quicklisp: pagetree depends on nothing outside itself.
+      - name: Tests
+        working-directory: pagetree
+        run: bin/test

@@ -34,4 +34,9 @@
                 model, fault-injection crash-recovery tests, ordered-scan checks."
   :depends-on ("pagetree")
   :serial t
-  :components ((:module "test" :components ((:file "test")))))
+  :components ((:module "test" :components ((:file "test"))))
+  ;; RUN-TESTS returns NIL on a failure, and test-op ignores what PERFORM returns,
+  ;; so the NIL becomes an error here or the suite passes regardless.
+  :perform (test-op (o c)
+             (unless (uiop:symbol-call '#:pagetree/test '#:run-tests)
+               (error "pagetree: the differential oracle failed"))))

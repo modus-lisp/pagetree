@@ -76,25 +76,25 @@ Load via ASDF — make the repo visible to ASDF, then load the system:
 (asdf:load-system "pagetree")
 ```
 
-Run the test suite. The one-command runner loads the system and runs the
-differential oracle, exiting non-zero on any failure:
+Run the test suite. `bin/test` loads the system and runs the differential
+oracle, exiting non-zero on any failure:
 
 ```sh
-./run-tests.sh
+bin/test
+# pagetree: every test passed
 ```
 
-It uses `sbcl` on `PATH` by default; override with `LISP=<impl> ./run-tests.sh`.
+`bin/test` is a Lisp file that runs on `$LISP` (default `sbcl`): `LISP=modus bin/test`.
+It finds the repo, and any siblings, from its own location; no ASDF setup is needed.
 
 Equivalently, from a REPL:
 
 ```lisp
-(asdf:load-system "pagetree/test")
-(pagetree/test:run-tests)   ; => T iff every check passes
+(asdf:test-system "pagetree")  ; signals an error if any check fails
+(pagetree/test:run-tests)      ; => T iff every check passes
 ```
 
-`(asdf:test-system "pagetree")` loads the test system via `test-op`; use
-`run-tests.sh` (or call `run-tests` directly) when you need a pass/fail exit
-status, since `test-op` does not itself fail the build on a check failure.
+`bench/bench.lisp` is the UTXO-workload benchmark, run by hand (see its header).
 
 ## License
 
